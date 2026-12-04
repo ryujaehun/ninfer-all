@@ -186,8 +186,11 @@ class SpeedOfLightTests(unittest.TestCase):
         # v18 adds the expert residency and delivery counters, which leave the counted work alone.
         report["schema_version"] = 18
         assert estimate(report, artifact, 1, 1)["tests"] == []
+        # v19 adds the --kv-resident request, which leaves the counted work alone.
         report["schema_version"] = 19
-        with self.assertRaisesRegex(ValueError, "v16, v17 or v18"):  # noqa: PT027
+        assert estimate(report, artifact, 1, 1)["tests"] == []
+        report["schema_version"] = 20
+        with self.assertRaisesRegex(ValueError, "v16 to v19"):  # noqa: PT027
             estimate(report, artifact, 1, 1)
 
     def test_speculative_report_is_rejected(self):

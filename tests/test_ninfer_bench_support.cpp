@@ -182,6 +182,24 @@ int test_cli_contract() {
     failures += expect(
         parse_for_test({"ninfer_bench", "--weights", "model.ninfer"}).rope_yarn_factor == 1.0F,
         "benchmark YaRN defaults off");
+    {
+        const auto resident = [](const char* value) {
+            return parse_for_test(
+                       {"ninfer_bench", "--weights", "model.ninfer", "--kv-resident", value})
+                .kv_resident;
+        };
+        failures += expect(!parse_for_test({"ninfer_bench", "--weights", "model.ninfer"})
+                                .kv_resident &&
+                               !resident("auto") && resident("all") == 0U &&
+                               resident("32768") == 32768U,
+                           "--kv-resident takes auto, all or a position count");
+        failures += expect(qb::kv_resident_name(std::nullopt) == "auto" &&
+                               qb::kv_resident_name(0U) == "all" &&
+                               qb::kv_resident_name(32768U) == "32768",
+                           "--kv-resident request names");
+        failures += expect_throws<std::invalid_argument>(
+            [&] { (void)resident("0"); }, "--kv-resident rejects zero positions");
+    }
     for (const auto* factor : {"1", "2.5", "4"}) {
         const auto yarn = parse_for_test(
             {"ninfer_bench", "--weights", "model.ninfer", "--rope-yarn-factor", factor});
@@ -420,6 +438,7 @@ qb::BenchEnvironment sample_environment() {
     env.max_context                       = 4096;
     env.rope_yarn_factor                  = 2.5F;
     env.prefill_chunk                     = 1024;
+    env.kv_resident                       = 32768;
     env.kv_cache                          = ninfer::KvCacheStorage::Int8Group64;
     env.speculative.backend               = ninfer::SpeculativeBackend::Mtp;
     env.speculative.draft_tokens          = 5;
@@ -452,7 +471,9 @@ int test_report_contract() {
 
     failures += expect(report.at("config").at("rope_yarn_factor") == 2.5,
                        "report preserves runtime YaRN factor");
-    failures += expect(report.at("schema_version") == 18, "report schema v18");
+    failures += expect(report.at("schema_version") == 19, "report schema v19");
+    failures += expect(report.at("config").at("kv_resident") == "32768",
+                       "report records the --kv-resident request");
     failures += expect(report.at("config").at("speculative_backend") == "mtp" &&
                            report.at("config").at("draft_tokens") == 5,
                        "report identifies its backend and window");

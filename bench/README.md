@@ -66,6 +66,7 @@ ninfer_bench --weights <artifact.ninfer>
           [-r, --repetitions <n>] [--warmup <n>]
           [--max-ctx <tokens>] [--prefill-chunk <tokens>]
           [--kv-dtype <bf16|int8|fp8|nvfp4|k8v4>] [--fast-prefill-kernel]
+          [--kv-resident <N|all|auto>]
           [--expert-residency <device|host|disk>] [--expert-cache-mib <N|auto>]
           [--embedding-residency <device|host>]
           [--expert-dma-share <F|auto>] [--expert-cpu-threads <n>]
@@ -117,7 +118,9 @@ For a DFlash2 companion artifact:
 The benchmark disables context retention because every repetition is an independent root request.
 Schema v16 records `speculative_backend`, `draft_tokens`, `ngram_draft_tokens`, `ngram_min_match`,
 and the proposal head independently; JSON and CSV identify DFlash2 explicitly. MTP alone reserves
-its extra lookahead KV margin. Schema v17 adds `rope_yarn_factor`.
+its extra lookahead KV margin. Schema v17 adds `rope_yarn_factor`. Schema v19 adds
+`kv_resident`, the `--kv-resident` request (`auto`, `all` or a position count) for a
+[streamed sparse-attention KV](../docs/qwen3-8-flash-next.md#streamed-sparse-attention-kv).
 
 `--rope-yarn-factor F` applies YaRN at a fixed factor in `[1,4]` to every position (default `1`,
 native RoPE). It does not change the context the workload or `--max-ctx` selects, nor the artifact,
@@ -175,7 +178,7 @@ matching test, phase, and roof it reports the measured time change and the fract
 the pre-change gap to the roof that the change closed; a negative value moved the run
 away from the roof. A baseline already at or above a roof reports `n/a` for that roof's
 gap closure. Tests or phases present in only one run are listed as unmatched.
-The tool requires schema v16, v17 or v18 and `--spec none`. It rejects speculative runs because proposals,
+The tool requires schema v16 to v19 and `--spec none`. It rejects speculative runs because proposals,
 verification, and acceptance make output tokens an invalid proxy for executed model work.
 
 Projection compute work is counted as `2 * matrix elements` for each executed text projection.
