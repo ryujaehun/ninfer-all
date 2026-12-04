@@ -21,7 +21,7 @@
 
 namespace ninfer::bench {
 
-inline constexpr int kSchemaVersion                   = 18;
+inline constexpr int kSchemaVersion                   = 19;
 inline constexpr std::string_view kArtifactType       = "ninfer_bench_report";
 inline constexpr std::string_view kDefaultCorpusPath  = "bench/fixtures/bench_corpus.ids";
 inline constexpr int kDecodeSeedTokens                = 1;
@@ -71,6 +71,7 @@ struct BenchOptions {
     std::uint32_t prefill_chunk = 0; // 0: the Engine's automatic chunk
     KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
     bool kv_cache_explicit      = false; // --kv-dtype given (else Inkling 2 stores MXFP8)
+    std::optional<std::uint32_t> kv_resident; // --kv-resident: unset auto, 0 every position
     SpeculativeOptions speculative;
     ExpertResidency expert_residency = ExpertResidency::Device;
     EmbeddingResidency embedding_residency = EmbeddingResidency::Device;
@@ -122,6 +123,7 @@ struct BenchEnvironment {
     std::uint32_t prefill_chunk = 0;
     bool fast_prefill_kernel    = false;
     KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
+    std::optional<std::uint32_t> kv_resident; // as requested: unset auto, 0 every position
     SpeculativeOptions speculative;
     ExpertResidency expert_residency = ExpertResidency::Device;
     EmbeddingResidency embedding_residency = EmbeddingResidency::Device;
@@ -172,6 +174,8 @@ std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult
 
 std::string json_escape(std::string_view value);
 std::string kv_cache_name(KvCacheStorage storage);
+// "auto", "all" or the position count of a --kv-resident request.
+std::string kv_resident_name(const std::optional<std::uint32_t>& positions);
 std::string expert_residency_name(ExpertResidency residency);
 std::string proposal_head_name(ProposalHead head);
 std::uint64_t file_size_or_zero(const std::string& path);

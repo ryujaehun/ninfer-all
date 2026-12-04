@@ -151,6 +151,7 @@ int main(int argc, char** argv) {
         engine_options.fast_prefill_kernel        = options.fast_prefill_kernel;
         engine_options.kv_cache      = options.kv_cache;
         engine_options.kv_cache_automatic = !options.kv_cache_explicit;
+        engine_options.kv_resident_positions = options.kv_resident;
         engine_options.context_cache.enabled = false;
         engine_options.speculative           = options.speculative;
         engine_options.cuda_graph_mode       = options.cuda_graph_mode;
@@ -171,6 +172,7 @@ int main(int argc, char** argv) {
         env.embedding_residency      = options.embedding_residency;
         env.fast_prefill_kernel      = options.fast_prefill_kernel;
         env.kv_cache                 = options.kv_cache;
+        env.kv_resident              = options.kv_resident;
         env.speculative              = options.speculative;
         env.repetitions              = options.repetitions;
         env.warmup                   = options.warmup;
