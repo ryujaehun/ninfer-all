@@ -162,7 +162,8 @@ python3.11 -m tools.convert --model models/Qwen4-35B-A3B --recipe qwen3_8_flash_
 `--components text` writes the model without its table, and `--components ngram` the table
 artifact, as for Flash-Next. A model without PLE converts with `--components text,mtp` and has no
 table. Both recipes bind every one of the release's 32,931 parameters (text, MTP, n-gram table and
-Vision tower) from its safetensors headers; neither has converted the release's weights.
+Vision tower) from its safetensors headers. `qwen3_8_flash_next` has converted the release's
+weights ([one RTX 3090](#the-release-on-one-rtx-3090)); `qwen3_8_flash_next_q8` has not.
 
 ## Running
 
@@ -225,10 +226,55 @@ targets; NInfer's own window 0 scores 4,095 targets and llama.cpp's first chunk 
 left out.
 
 Not checked on the release: video; the FP8 release
-([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)); the safetensors recipes'
-output; pipeline stages, tensor parallelism, the CPU share, the context cache and the KV formats
+([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)); the `qwen3_8_flash_next_q8`
+recipe's output; pipeline stages, tensor parallelism, the CPU share, the context cache and the KV formats
 other than BF16 and INT8 (the [synthetic checks](#checks-on-a-synthetic-checkpoint) cover them);
-speed with host or disk experts and on other cards.
+speed with disk experts, and on cards other than the RTX A6000 and the
+[RTX 3090](#the-release-on-one-rtx-3090).
+
+## The release on one RTX 3090
+
+[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (33 safetensors shards of BF16)
+converts as it is: `ngram_vocab_size_base` is 10,000,000 (a table of 160,003,584 rows, 20.8 GB as
+FP8 rows), the tokenizer and its Jinja chat template (reasoning efforts `xhigh`, `high`, `low` and
+`off`) are in `tokenizer-compat/`, and the Vision tower is in the checkpoint.
+
+```bash
+python3 -m tools.convert --model models/Qwen4-35B-A3B --recipe qwen3_8_flash_next \
+  --components text,mtp,ngram,vision --source ngram=models/Qwen4-35B-A3B \
+  --out models/qwen4-35b-a3b-ninfer-v3.ninfer
+```
+
+The artifact is 43.9 GB (the table included) and took 70 minutes on a 16-thread allocation with
+one RTX 3090, 44 of them the table's hashing pass. The model answers Korean and English prompts,
+reads text and shapes from an image, and finds two records in prompts of 239,311 and 370,540
+tokens.
+
+Measured with `ninfer_bench` on one RTX 3090 (sm_86 build, driver 595.112, `--kv-dtype rk8v4`,
+a 4,096-token prompt then 256 tokens, three repetitions, 2026-12-04; no Vision tower):
+
+| `--max-ctx` | Experts | KV | Prompt chunk | Prefill t/s | Decode t/s | MTP accepted | Device memory planned |
+|---|---|---|---|---|---|---|---|
+| 131,072 | device | device | 1,024 | 3,047 | 175.0 (117.9 without MTP) | 72% | 22.7 GiB |
+| 262,144 | device | `--kv-resident 32768` | 1,024 | 3,069 | 175.8 | 72% | 22.3 GiB |
+| 524,288 | device | `--kv-resident 32768` | 512 | 2,567 | 168.5 | 68% | 22.8 GiB |
+| 1,048,576 | host, 15.4 GiB cache | streamed (auto) | 1,024 | 2,216 | 84.8 (66.2 without MTP) | 71% | - |
+
+MTP runs with `--spec mtp --draft-tokens 3`. With every expert on the device the weights take
+20.7 GiB (21.5 GiB with the Vision tower), so the context decides what else fits in 24 GB:
+
+- The sparse-attention KV in device memory costs 8.6 KiB a position (1.1 GiB at 131,072);
+  `--kv-resident 32768` keeps 280 MiB of it there and decodes as fast.
+- Each sparse-attention layer keeps its pooled indexer keys in FP32, 128 MiB a layer at 1,048,576
+  positions (1.4 GiB over the ten layers and the MTP block's), and a prompt chunk's selection
+  takes four bytes for every block and query (1 GiB at 1,048,576 positions and 1,024-token
+  chunks). At 1,048,576 positions device experts run out of memory at any chunk size.
+- `ninfer-serve --vision` with device experts at 262,144 positions fits with
+  `--prefill-chunk 256 --vision-max-merged 2048` (246 MiB free after load; prefill 1,430 t/s,
+  decode 117 to 151 t/s on chat requests); 512-token chunks leave 12 MiB.
+- Host experts (`--expert-residency host`) serve 1,048,576 positions with the Vision tower in a
+  47 GiB memory allocation; the device cache holds 83% of the experts and takes 88.8% of the
+  routes, and decoding is about 62 t/s on chat requests.
 
 ## Checks on a synthetic checkpoint
 
