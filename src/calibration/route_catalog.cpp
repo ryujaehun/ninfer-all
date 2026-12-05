@@ -95,6 +95,7 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         add("q4_linear_add/5120x6144", q4_linear_add);
         add("q4_linear_add/5120x17408", q4_linear_add);
         add("q6_head/248320x5120", {"gemv", "small_t"});
+        add("q6_head/248320x2048", {"gemv", "small_t"});
         add("q4_linear_swiglu/34816x17408x5120",
             {"gemv_pair", "small_t_tiled", "split_half_pair_c40", "split_half_pair_c48",
              "split_half_pair_c128", "split_half_pair_c128_tail"});

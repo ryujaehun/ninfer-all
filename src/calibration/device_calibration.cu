@@ -1322,6 +1322,7 @@ void calibrate_groupwise(ops::DeviceRouteProfile& profile, Timer& timer,
     SyntheticWeight out_q4            = row_split_weight(QType::Q4_G64_FP16, hidden, 6144);
     SyntheticWeight down_q4           = row_split_weight(QType::Q4_G64_FP16, hidden, 17408);
     SyntheticWeight head_q6           = row_split_weight(QType::Q6_G64_FP16, 248320, hidden);
+    SyntheticWeight head_q6_2048      = row_split_weight(QType::Q6_G64_FP16, 248320, 2048);
     DeviceBuffer x_hidden       = bf16_buffer(static_cast<std::size_t>(hidden) * max_tokens);
     DeviceBuffer x_mixer        = bf16_buffer(static_cast<std::size_t>(6144) * max_tokens);
     DeviceBuffer x_intermediate = bf16_buffer(static_cast<std::size_t>(17408) * max_tokens);
@@ -1417,6 +1418,14 @@ void calibrate_groupwise(ops::DeviceRouteProfile& profile, Timer& timer,
          [&](std::int32_t cols, cudaStream_t stream) {
              Tensor x = tensor(x_hidden, hidden, cols), o = tensor(logits, 248320, cols);
              ops::linear(x, head_q6.weight, o, stream);
+         },
+         view(logits, 248320),
+         {}},
+        {"q6_head/248320x2048",
+         decode_widths(),
+         [&](std::int32_t cols, cudaStream_t stream) {
+             Tensor x = tensor(x_hidden, 2048, cols), o = tensor(logits, 248320, cols);
+             ops::linear(x, head_q6_2048.weight, o, stream);
          },
          view(logits, 248320),
          {}},

@@ -24,7 +24,8 @@ constexpr std::array kShapes{
                routed_q6_n248320_k5120, select_q6_n248320_k5120_fp32,
                select_q6_n248320_k5120_unified_fp32},
     ShapeEntry{34816, 5120, select_q6_n34816_k5120},
-    ShapeEntry{248320, 2048, select_q6_n248320_k2048, select_q6_n248320_k2048_unified},
+    ShapeEntry{248320, 2048, select_q6_n248320_k2048, select_q6_n248320_k2048_unified,
+               routed_q6_n248320_k2048},
     ShapeEntry{1152, 1536, select_q6_n1152_k1536, select_q6_n1152_k1536_unified},
 };
 } // namespace
