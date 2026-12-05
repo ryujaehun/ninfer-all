@@ -229,8 +229,15 @@ __global__ void middle_kernel(const __nv_bfloat16* m, const int* ids, const Weig
     }
     const auto* codes = q ? q + std::int64_t(token) * kHidden : nullptr;
     const auto* xs = scales ? scales + std::int64_t(token) * (kHidden / 32) : nullptr;
-    const float g = dot<Format, kHidden, A8>(gate[expert], row, x, codes, xs, threadIdx.x & 31);
-    const float u = dot<Format, kHidden, A8>(up[expert], row, x, codes, xs, threadIdx.x & 31);
+    float g, u;
+    if constexpr (!A8 && kHidden % 256 == 0 &&
+                  (Format == QType::Q4_G64_FP16 || Format == QType::Q5_G64_FP16 ||
+                   Format == QType::Q8_G32_FP16)) {
+        dot_pair_vec8_a16<Format, kHidden>(gate[expert], up[expert], row, x, threadIdx.x & 31, g, u);
+    } else {
+        g = dot<Format, kHidden, A8>(gate[expert], row, x, codes, xs, threadIdx.x & 31);
+        u = dot<Format, kHidden, A8>(up[expert], row, x, codes, xs, threadIdx.x & 31);
+    }
     if ((threadIdx.x & 31) == 0) {
         middle[(std::int64_t(token) * kSlots + slot) * kWidth + row] =
             g / (1.0f + expf(-g)) * u;

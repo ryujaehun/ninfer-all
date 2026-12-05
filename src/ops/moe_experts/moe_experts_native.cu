@@ -192,9 +192,127 @@ __global__ void quantize_groups(const Source* x, int columns, signed char* codes
     if (lane == 0) { scales[group] = scale; }
 }
 
+__device__ __forceinline__ void load_x8(const __nv_bfloat16* x, int col, float (&out)[8]) {
+    const uint4 v = __ldg(reinterpret_cast<const uint4*>(x + col));
+    const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 f = __bfloat1622float2(pairs[i]);
+        out[2 * i]     = f.x;
+        out[2 * i + 1] = f.y;
+    }
+}
+
+__device__ __forceinline__ void load_x8(const float* x, int col, float (&out)[8]) {
+    const float4 a = __ldg(reinterpret_cast<const float4*>(x + col));
+    const float4 b = __ldg(reinterpret_cast<const float4*>(x + col + 4));
+    out[0] = a.x, out[1] = a.y, out[2] = a.z, out[3] = a.w;
+    out[4] = b.x, out[5] = b.y, out[6] = b.z, out[7] = b.w;
+}
+
+template <QType Format, int K>
+__device__ __forceinline__ void load_weight8(const Weight& w, int row, int group, int sub,
+                                             std::uint32_t& low, unsigned& high, uint2& raw,
+                                             float& scale) {
+    constexpr int group_size = Format == QType::Q8_G32_FP16 ? 32 : 64;
+    constexpr int groups     = K / group_size;
+    const std::int64_t record = w.layout == QuantLayout::RowSplitPanel
+        ? (std::int64_t(row / 64) * groups + group) * 64 + row % 64
+        : std::int64_t(row) * groups + group;
+    scale = __half2float(__ldg(static_cast<const __half*>(w.scales) + std::int64_t(row) * groups + group));
+    const auto* codes = static_cast<const unsigned char*>(w.qdata);
+    if constexpr (Format == QType::Q8_G32_FP16) {
+        raw = __ldg(reinterpret_cast<const uint2*>(codes + record * 32 + sub * 8));
+    } else {
+        low = __ldg(reinterpret_cast<const std::uint32_t*>(codes + record * 32 + sub * 4));
+        if constexpr (Format == QType::Q5_G64_FP16) {
+            high = static_cast<unsigned>(__ldg(static_cast<const unsigned char*>(w.qhigh) + record * 8 + sub));
+        }
+    }
+}
+
+template <QType Format>
+__device__ __forceinline__ float accum_weight8(std::uint32_t low, unsigned high, uint2 raw,
+                                               float scale, const float (&xv)[8]) {
+    float acc = 0.0f;
+    if constexpr (Format == QType::Q8_G32_FP16) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int q0 = static_cast<signed char>((raw.x >> (8 * i)) & 255u);
+            const int q1 = static_cast<signed char>((raw.y >> (8 * i)) & 255u);
+            acc = fmaf(float(q0), xv[i], acc);
+            acc = fmaf(float(q1), xv[i + 4], acc);
+        }
+    } else {
+        constexpr int bits     = Format == QType::Q4_G64_FP16 ? 4 : 5;
+        constexpr unsigned msb = 1u << (bits - 1);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            unsigned u = (low >> (4 * i)) & 15u;
+            if constexpr (Format == QType::Q5_G64_FP16) { u |= ((high >> i) & 1u) << 4; }
+            const int q = int(u ^ msb) - int(msb);
+            acc = fmaf(float(q), xv[i], acc);
+        }
+    }
+    return acc * scale;
+}
+
+template <QType Format, int K, typename Source>
+__device__ float dot_vec8_a16(const Weight& w, int row, const Source* x, int lane) {
+    constexpr int group_size       = Format == QType::Q8_G32_FP16 ? 32 : 64;
+    constexpr int groups_per_iter  = 256 / group_size;
+    const int sub                  = Format == QType::Q8_G32_FP16 ? (lane & 3) : (lane & 7);
+    const int g_off                = Format == QType::Q8_G32_FP16 ? (lane >> 2) : (lane >> 3);
+    float sum = 0.0f;
+    for (int base_group = 0; base_group < K / group_size; base_group += groups_per_iter) {
+        const int group = base_group + g_off;
+        const int col   = group * group_size + sub * 8;
+        float xv[8];
+        load_x8(x, col, xv);
+        std::uint32_t low = 0;
+        unsigned high     = 0;
+        uint2 raw{};
+        float ws = 0.0f;
+        load_weight8<Format, K>(w, row, group, sub, low, high, raw, ws);
+        sum += accum_weight8<Format>(low, high, raw, ws, xv);
+    }
+    return warp_sum(sum);
+}
+
+template <QType Format, int K, typename Source>
+__device__ void dot_pair_vec8_a16(const Weight& w0, const Weight& w1, int row, const Source* x,
+                                  int lane, float& out0, float& out1) {
+    constexpr int group_size      = Format == QType::Q8_G32_FP16 ? 32 : 64;
+    constexpr int groups_per_iter = 256 / group_size;
+    const int sub                 = Format == QType::Q8_G32_FP16 ? (lane & 3) : (lane & 7);
+    const int g_off               = Format == QType::Q8_G32_FP16 ? (lane >> 2) : (lane >> 3);
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (int base_group = 0; base_group < K / group_size; base_group += groups_per_iter) {
+        const int group = base_group + g_off;
+        const int col   = group * group_size + sub * 8;
+        float xv[8];
+        load_x8(x, col, xv);
+        std::uint32_t low0 = 0, low1 = 0;
+        unsigned high0 = 0, high1 = 0;
+        uint2 raw0{}, raw1{};
+        float ws0 = 0.0f, ws1 = 0.0f;
+        load_weight8<Format, K>(w0, row, group, sub, low0, high0, raw0, ws0);
+        load_weight8<Format, K>(w1, row, group, sub, low1, high1, raw1, ws1);
+        sum0 += accum_weight8<Format>(low0, high0, raw0, ws0, xv);
+        sum1 += accum_weight8<Format>(low1, high1, raw1, ws1, xv);
+    }
+    out0 = warp_sum(sum0);
+    out1 = warp_sum(sum1);
+}
+
 template <QType Format, int K, bool A8, typename Source>
 __device__ float dot(const Weight& w, int row, const Source* x, const signed char* q,
                      const float* x_scales, int lane) {
+    if constexpr (!A8 && K % 256 == 0 &&
+                  (Format == QType::Q4_G64_FP16 || Format == QType::Q5_G64_FP16 ||
+                   Format == QType::Q8_G32_FP16)) {
+        return dot_vec8_a16<Format, K>(w, row, x, lane);
+    }
     float sum = 0;
     for (int column = lane * 4; column < K; column += 128) {
         if constexpr (Format == QType::BF16) {
