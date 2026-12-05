@@ -136,6 +136,7 @@ struct ServeOptions {
     EmbeddingResidency embedding_residency = EmbeddingResidency::Auto;
     bool mtp_experts_q4     = false;
     bool gdn_state_fp16     = false;
+    bool hc_q8              = false;
     bool rope_yarn          = false;
     float rope_yarn_factor  = 1.0F;
     float rope_scaling_factor                   = 1.0F;

@@ -502,8 +502,12 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
         const auto source = reader.read_object(placement->object);
         totals.read_bytes = checked_add(totals.read_bytes, source.size(), "transcode read bytes");
         std::vector<std::byte> encoded(static_cast<std::size_t>(placement->bytes));
-        transcode_row_split(*placement->transcode,
-                            reader.directory().tensor(placement->object).shape, source, encoded);
+        const auto& shape = reader.directory().tensor(placement->object).shape;
+        if (*placement->transcode == QType::GGUF_Q8_0) {
+            transcode_bf16_to_gguf_q8_0(shape, source, encoded);
+        } else {
+            transcode_row_split(*placement->transcode, shape, source, encoded);
+        }
         const ScopedRank bound(device, placement->rank);
         check_cuda(ninfer::copy_and_wait(bases[placement->rank] + placement->offset, encoded.data(),
                                          encoded.size(), cudaMemcpyHostToDevice),
@@ -653,9 +657,12 @@ WeightGeometry placement_geometry(const Reader& reader, const DevicePlacement& p
     if (placement.selection) {
         return selected_geometry(reader.geometry(*placement.source), *placement.selection);
     }
-    return placement.transcode ? weight_geometry(*placement.transcode, QuantLayout::RowSplit,
-                                                 reader.directory().tensor(placement.object).shape)
-                               : reader.geometry(placement.object);
+    return placement.transcode
+               ? weight_geometry(*placement.transcode,
+                                 *placement.transcode == QType::GGUF_Q8_0 ? QuantLayout::GgufBlocks
+                                                                          : QuantLayout::RowSplit,
+                                 reader.directory().tensor(placement.object).shape)
+               : reader.geometry(placement.object);
 }
 
 // upload_device_bytes, then the panel permutation of the placements that ask for it. Loading and a

@@ -323,6 +323,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                experts in the text layers' formats\n"
            "  --gdn-state-fp16              keep the GDN recurrent state in FP16 (halves\n"
            "                                each host state image)\n"
+           "  --hc-q8                       transcode BF16 hyper-connection weights to Q8_0\n"
+           "                                while loading\n"
            "  --rope-yarn                   past the model's native window, apply Qwen's\n"
            "                                YaRN at factor max-context / native instead of\n"
            "                                unscaled RoPE\n"
@@ -1676,6 +1678,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "gdn-state-fp16", [&](bool on) { options.gdn_state_fp16 = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "hc-q8", [&](bool on) { options.hc_q8 = on; })) {
             continue;
         }
         if (product::switch_option(arg, "rope-yarn", [&](bool on) { options.rope_yarn = on; })) {

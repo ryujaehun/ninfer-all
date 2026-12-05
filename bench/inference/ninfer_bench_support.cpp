@@ -495,6 +495,7 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
                        options.cuda_graph_mode = on ? CudaGraphMode::On : CudaGraphMode::Off;
                    })) {
         } else if (product::switch_option(arg, "profile-measured", [&](bool on) { options.profile_measured = on; })) {
+        } else if (product::switch_option(arg, "hc-q8", [&](bool on) { options.hc_q8 = on; })) {
         } else if (arg == "-o" || arg == "--output") {
             const std::string selected = value("--output");
             if (selected == "table") {

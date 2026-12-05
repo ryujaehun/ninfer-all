@@ -26,4 +26,11 @@ namespace ninfer::artifact {
 void transcode_row_split(QType target, std::span<const std::uint64_t> shape,
                          std::span<const std::byte> source, std::span<std::byte> destination);
 
+// Contiguous BF16 [rows, cols] (cols % 32 == 0) -> GgufBlocks GGUF_Q8_0 (34 bytes per 32 values).
+[[nodiscard]] bool bf16_to_gguf_q8_0_supported(QType source, QType target) noexcept;
+
+void transcode_bf16_to_gguf_q8_0(std::span<const std::uint64_t> shape,
+                                 std::span<const std::byte> source,
+                                 std::span<std::byte> destination);
+
 } // namespace ninfer::artifact

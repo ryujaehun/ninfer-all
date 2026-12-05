@@ -445,6 +445,7 @@ int main(int argc, char** argv) {
         cli.prompt_routes.apply(engine_options);
         engine_options.mtp_experts_q4           = cli.mtp_experts_q4;
         engine_options.gdn_state_fp16           = cli.gdn_state_fp16;
+        engine_options.hc_q8                    = cli.hc_q8;
         engine_options.rope_yarn                = cli.rope_yarn;
         engine_options.rope_yarn_factor         = cli.rope_yarn_factor;
         engine_options.rope_scaling_factor           = cli.rope_scaling_factor;

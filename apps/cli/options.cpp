@@ -331,6 +331,7 @@ std::string usage_text(const char* argv0) {
            "  --mtp-experts-q4              Qwen3.6-35B-A3B: store the MTP layer's routed\n"
            "                                experts in the text layers' formats\n"
            "  --gdn-state-fp16              keep the GDN recurrent state in FP16\n"
+           "  --hc-q8                       transcode BF16 hyper-connection weights to Q8_0\n"
            "  --mlp-a8-decode               integer-activation MLP gate_up at decode and\n"
            "                                verify widths\n"
            "  --no-prefill-a8               return full prefill tiles to their A16 routes,\n"
@@ -604,6 +605,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.mtp_experts_q4 = on; })) {
         } else if (product::switch_option(arg, "gdn-state-fp16",
                                           [&](bool on) { options.gdn_state_fp16 = on; })) {
+        } else if (product::switch_option(arg, "hc-q8",
+                                          [&](bool on) { options.hc_q8 = on; })) {
         } else if (product::switch_option(arg, "rope-yarn",
                                           [&](bool on) { options.rope_yarn = on; })) {
         } else if (arg == "--rope-yarn-factor") {

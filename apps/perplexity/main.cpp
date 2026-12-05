@@ -103,6 +103,7 @@ struct Options {
     ninfer::product::PromptRouteFlags prompt_routes;
     bool mtp_experts_q4                 = false;
     bool gdn_state_fp16                 = false;
+    bool hc_q8                          = false;
     bool rope_yarn                      = false;
     float rope_yarn_factor              = 1.0F;
     float rope_scaling_factor                   = 1.0F;
@@ -147,7 +148,7 @@ std::string usage_text() {
            "[--output "
            "<directory>]\n"
            "       [--lm-head-q4|--lm-head-q6] [--embedding-q4|--embedding-q6] [--mtp-experts-q4] "
-           "[--gdn-state-fp16]\n"
+           "[--gdn-state-fp16] [--hc-q8]\n"
            "       [--embedding-residency device|host]\n"
            "       [--lora FNAME[,...]] [--lora-scaled FNAME:SCALE[,...]]\n"
            "       [--control-vector FNAME[,...]] [--control-vector-scaled FNAME:SCALE[,...]]\n"
@@ -282,6 +283,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                    [&](bool on) { out.mtp_experts_q4 = on; })) {
         } else if (ninfer::product::switch_option(option, "gdn-state-fp16",
                                                    [&](bool on) { out.gdn_state_fp16 = on; })) {
+        } else if (ninfer::product::switch_option(option, "hc-q8",
+                                                   [&](bool on) { out.hc_q8 = on; })) {
         } else if (option == "--devices") {
             const std::string list(value("--devices"));
             std::size_t begin = 0;
@@ -541,6 +544,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     options.prompt_routes.apply(engine_options);
     engine_options.mtp_experts_q4   = options.mtp_experts_q4;
     engine_options.gdn_state_fp16   = options.gdn_state_fp16;
+    engine_options.hc_q8            = options.hc_q8;
     engine_options.rope_yarn        = options.rope_yarn;
     engine_options.rope_yarn_factor = options.rope_yarn_factor;
     engine_options.rope_scaling_factor           = options.rope_scaling_factor;

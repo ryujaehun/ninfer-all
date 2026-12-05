@@ -340,6 +340,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     load.mtp          = mtp;
     load.dflash2      = dflash2;
     load.loop_depth   = options.loop_depth;
+    load.hc_q8        = options.hc_q8;
     if (dspine) { load.dspine = speculative.draft_model; }
     // Tensor parallelism: every layer's mixer heads, routed experts and shared expert (dense Qwen4:
     // MLP rows) divided over the devices, and the head's rows; the MTP block, the DFlash2 drafter

@@ -1651,6 +1651,34 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         files.push_back(record.path ? options.artifact.parent_path() / *record.path
                                     : options.artifact);
     }
+    if (options.hc_q8) {
+        const auto transcode_hc_matrix = [&](WeightId id) {
+            const auto& binding = b.at(id).reference.binding;
+            for (const auto& part : binding.parts) {
+                if (binder.selected(part.object)) { continue; }
+                const auto geometry = binder.geometry(part.object);
+                if (geometry.layout == QuantLayout::Contiguous && geometry.format == QType::BF16) {
+                    binder.transcode_device(part.object, QType::GGUF_Q8_0);
+                }
+            }
+        };
+        const auto transcode_hc = [&](const HyperConnectionWeights& hc) {
+            transcode_hc_matrix(hc.down);
+            transcode_hc_matrix(hc.up);
+            if (hc.inject) { transcode_hc_matrix(*hc.inject); }
+        };
+        for (const auto& layer : weights.layers) {
+            transcode_hc(layer.attn_hc);
+            transcode_hc(layer.mlp_hc);
+        }
+        transcode_hc(weights.final_mixer);
+        if (mtp_weights) {
+            transcode_hc(mtp_weights->layer.attn_hc);
+            transcode_hc(mtp_weights->layer.mlp_hc);
+            transcode_hc(mtp_weights->final_mixer);
+        }
+    }
+
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
     auto backing = artifact::materialize(

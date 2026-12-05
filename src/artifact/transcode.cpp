@@ -257,4 +257,95 @@ void transcode_row_split(QType target, std::span<const std::uint64_t> shape,
     }
 }
 
+namespace {
+
+constexpr int kQ8BlockValues = 32;
+constexpr int kQ8BlockBytes  = 34;
+
+float bf16_to_float(std::uint16_t bf16) {
+    return bits_float(static_cast<std::uint32_t>(bf16) << 16U);
+}
+
+void transcode_q8_0_rows(std::uint64_t cols, std::span<const std::byte> source,
+                         std::span<std::byte> destination, std::uint64_t begin_row,
+                         std::uint64_t end_row) {
+    const std::uint64_t blocks_per_row = cols / kQ8BlockValues;
+    const std::uint64_t src_row_bytes  = cols * sizeof(std::uint16_t);
+    const std::uint64_t dst_row_bytes  = blocks_per_row * kQ8BlockBytes;
+    for (std::uint64_t row = begin_row; row < end_row; ++row) {
+        const std::byte* src_row = source.data() + row * src_row_bytes;
+        std::byte* dst_row       = destination.data() + row * dst_row_bytes;
+        for (std::uint64_t blk = 0; blk < blocks_per_row; ++blk) {
+            const std::byte* src_blk = src_row + blk * kQ8BlockValues * sizeof(std::uint16_t);
+            std::byte* dst_blk       = dst_row + blk * kQ8BlockBytes;
+            float vals[kQ8BlockValues];
+            float max_abs = 0.0F;
+            for (int k = 0; k < kQ8BlockValues; ++k) {
+                const float v = bf16_to_float(load_u16(src_blk + k * sizeof(std::uint16_t)));
+                vals[k]       = v;
+                max_abs       = std::max(max_abs, std::fabs(v));
+            }
+            const std::uint16_t d_fp16 = float_to_half(max_abs / 127.0F);
+            const float d              = half_to_float(d_fp16);
+            const float inv_d          = (d != 0.0F) ? (1.0F / d) : 0.0F;
+            store_u16(dst_blk, d_fp16);
+            for (int k = 0; k < kQ8BlockValues; ++k) {
+                const int q    = code_for(vals[k], inv_d, -127, 127);
+                dst_blk[2 + k] = static_cast<std::byte>(static_cast<std::int8_t>(q));
+            }
+        }
+    }
+}
+
+} // namespace
+
+bool bf16_to_gguf_q8_0_supported(QType source, QType target) noexcept {
+    return source == QType::BF16 && target == QType::GGUF_Q8_0;
+}
+
+void transcode_bf16_to_gguf_q8_0(std::span<const std::uint64_t> shape,
+                                 std::span<const std::byte> source,
+                                 std::span<std::byte> destination) {
+    if (shape.size() != 2 || shape[1] % kQ8BlockValues != 0) {
+        throw ArtifactError("GGUF_Q8_0 transcode requires a 2D matrix with columns divisible by 32");
+    }
+    const WeightGeometry source_geometry =
+        weight_geometry(QType::BF16, QuantLayout::Contiguous, shape);
+    const WeightGeometry target_geometry =
+        weight_geometry(QType::GGUF_Q8_0, QuantLayout::GgufBlocks, shape);
+    if (source.size() != source_geometry.bytes || destination.size() != target_geometry.bytes) {
+        throw ArtifactError("GGUF_Q8_0 transcode payload sizes do not match the tensor shape");
+    }
+    const std::uint64_t rows = shape[0];
+    const std::uint64_t cols = shape[1];
+    const std::uint64_t workers =
+        std::clamp<std::uint64_t>(std::thread::hardware_concurrency(), 1, std::max<std::uint64_t>(rows, 1));
+    if (workers == 1) {
+        transcode_q8_0_rows(cols, source, destination, 0, rows);
+        return;
+    }
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<std::size_t>(workers - 1));
+    std::vector<std::exception_ptr> failures(static_cast<std::size_t>(workers));
+    for (std::uint64_t worker = 1; worker < workers; ++worker) {
+        pool.emplace_back([&, worker] {
+            try {
+                transcode_q8_0_rows(cols, source, destination, rows * worker / workers,
+                                    rows * (worker + 1) / workers);
+            } catch (...) {
+                failures[static_cast<std::size_t>(worker)] = std::current_exception();
+            }
+        });
+    }
+    try {
+        transcode_q8_0_rows(cols, source, destination, 0, rows / workers);
+    } catch (...) {
+        failures[0] = std::current_exception();
+    }
+    for (std::thread& thread : pool) { thread.join(); }
+    for (const std::exception_ptr& failure : failures) {
+        if (failure) { std::rethrow_exception(failure); }
+    }
+}
+
 } // namespace ninfer::artifact

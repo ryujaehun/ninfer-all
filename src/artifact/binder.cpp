@@ -166,8 +166,12 @@ void Binder::transcode_device(ObjectHandle object, QType target) {
     if (demand.host) {
         throw ArtifactError(tensor.id + ": a transcoded object cannot also keep Host bytes");
     }
-    if (geometry.layout != QuantLayout::RowSplit ||
-        !row_split_transcode_supported(geometry.format, target)) {
+    const bool row_split_ok = geometry.layout == QuantLayout::RowSplit &&
+                              row_split_transcode_supported(geometry.format, target);
+    const bool q8_0_ok = geometry.layout == QuantLayout::Contiguous &&
+                         bf16_to_gguf_q8_0_supported(geometry.format, target) &&
+                         tensor.shape.size() == 2 && tensor.shape[1] % 32 == 0;
+    if (!row_split_ok && !q8_0_ok) {
         throw ArtifactError(tensor.id + ": object format cannot be transcoded as requested");
     }
     if (demand.transcode && *demand.transcode != target) {
@@ -325,10 +329,14 @@ MaterializationPlan Binder::finish(std::uint64_t evictable_alignment) && {
     const auto device_bytes = [&](std::size_t index) {
         const ObjectHandle handle{index};
         const auto& demand = demands_[index];
-        return demand.transcode ? weight_geometry(*demand.transcode, QuantLayout::RowSplit,
-                                                  reader_.directory().tensor(handle).shape)
-                                      .bytes
-                                : reader_.geometry(handle).bytes;
+        return demand.transcode
+                   ? weight_geometry(*demand.transcode,
+                                     *demand.transcode == QType::GGUF_Q8_0
+                                         ? QuantLayout::GgufBlocks
+                                         : QuantLayout::RowSplit,
+                                     reader_.directory().tensor(handle).shape)
+                         .bytes
+                   : reader_.geometry(handle).bytes;
     };
     std::size_t rank_count = 1;
     for (const auto& demand : demands_) {

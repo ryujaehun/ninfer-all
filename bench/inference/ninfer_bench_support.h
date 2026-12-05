@@ -80,6 +80,7 @@ struct BenchOptions {
     int device            = 0;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     bool prefill_a8       = true;
+    bool hc_q8            = false;
     bool prefill_cublas   = false;
     bool prefill_cublas_projections = true;
     bool profile_measured = false;

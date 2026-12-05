@@ -241,6 +241,8 @@ struct LoadOptions {
     std::vector<double> tensor_split;
     // The artifact's loop adapter (its `loop` component, or an overlay's), run as these ask.
     LoopDepthOptions loop_depth;
+    // Transcode BF16 hyper-connection down/up/inject matrices to GGUF Q8_0 at load.
+    bool hc_q8 = false;
 };
 
 class Model {

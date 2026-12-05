@@ -156,6 +156,7 @@ int main(int argc, char** argv) {
         engine_options.speculative           = options.speculative;
         engine_options.cuda_graph_mode       = options.cuda_graph_mode;
         engine_options.prefill_a8            = options.prefill_a8;
+        engine_options.hc_q8                 = options.hc_q8;
         engine_options.prefill_cublas        = options.prefill_cublas;
         engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
         engine_options.expert_residency      = options.expert_residency;
