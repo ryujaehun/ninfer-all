@@ -457,8 +457,7 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
                 options.expert_cache_bytes = std::uint64_t(parse_u32(mib, "expert-cache-mib", true))
                                              << 20;
             }
-        } else if ((arg == "--expert-dma-share" || arg == "--expert-cpu-threads") &&
-                   product::parse_hybrid_expert_option(arg, options.hybrid_experts,
+        } else if (product::parse_hybrid_expert_option(arg, options.hybrid_experts,
                                                        [&] { return value(arguments[i].c_str()); })) {
         } else if (product::switch_option(arg, "fast-prefill-kernel", [&](bool on) { options.fast_prefill_kernel = on; })) {
         } else if (arg == "--spec") {
