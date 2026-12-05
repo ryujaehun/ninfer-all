@@ -73,15 +73,17 @@ __device__ __forceinline__ void unpack_bf16x8(const uint4& v, float (&out)[8]) {
     }
 }
 
-template <typename Input>
+template <typename Input, bool UseLdg = false>
 __device__ __forceinline__ void load_input(const Input* p, float (&out)[8]) {
     if constexpr (std::is_same_v<Input, float>) {
-        const float4 a = *reinterpret_cast<const float4*>(p);
-        const float4 b = *reinterpret_cast<const float4*>(p + 4);
+        const auto* fp = reinterpret_cast<const float4*>(p);
+        const float4 a = UseLdg ? __ldg(fp) : fp[0];
+        const float4 b = UseLdg ? __ldg(fp + 1) : fp[1];
         out[0] = a.x, out[1] = a.y, out[2] = a.z, out[3] = a.w;
         out[4] = b.x, out[5] = b.y, out[6] = b.z, out[7] = b.w;
     } else {
-        unpack_bf16x8(*reinterpret_cast<const uint4*>(p), out);
+        const auto* up = reinterpret_cast<const uint4*>(p);
+        unpack_bf16x8(UseLdg ? __ldg(up) : *up, out);
     }
 }
 
@@ -235,7 +237,7 @@ __global__ void __launch_bounds__(kSelectWarps * 32)
 // column chunk, a grid of one row of CTAs), each CTA counts itself in `done` once its logits have
 // reached the device, and the last one counted selects every token, a warp a token, and leaves
 // `done` at zero.
-template <class G, typename Input, bool Select, bool Staged>
+template <class G, typename Input, bool Select, bool Staged, int MaxCols = kColumnChunk>
 __global__ void __launch_bounds__(kRowWarps * 32)
     moe_route_logits_kernel(const Input* __restrict__ m, const __nv_bfloat16* __restrict__ router,
                             const __nv_bfloat16* __restrict__ shared_gate, int experts, int tokens,
@@ -269,22 +271,23 @@ __global__ void __launch_bounds__(kRowWarps * 32)
         __syncthreads();
     }
     if (owned) {
-        float acc[kColumnChunk] = {};
+        constexpr int kLoopCols = MaxCols < kColumnChunk ? MaxCols : kColumnChunk;
+        float acc[kLoopCols] = {};
 #pragma unroll
         for (int i = 0; i < G::kVectorsPerLane; ++i) {
             const int v = lane + 32 * i;
             float wf[8];
             unpack_bf16x8(wv[i], wf);
 #pragma unroll
-            for (int j = 0; j < kColumnChunk; ++j) {
-                if (j < count) {
+            for (int j = 0; j < kLoopCols; ++j) {
+                if (MaxCols < kColumnChunk || j < count) {
                     float x[8];
                     if constexpr (Staged) {
-                        load_input(reinterpret_cast<const Input*>(staged) +
-                                       static_cast<std::int64_t>(j) * G::kHidden + 8 * v,
-                                   x);
+                        load_input<Input, false>(reinterpret_cast<const Input*>(staged) +
+                                                     static_cast<std::int64_t>(j) * G::kHidden + 8 * v,
+                                                 x);
                     } else {
-                        load_input(m + static_cast<std::int64_t>(t0 + j) * G::kHidden + 8 * v, x);
+                        load_input<Input, true>(m + static_cast<std::int64_t>(t0 + j) * G::kHidden + 8 * v, x);
                     }
 #pragma unroll
                     for (int e = 0; e < 8; ++e) { acc[j] = fmaf(wf[e], x[e], acc[j]); }
@@ -293,8 +296,8 @@ __global__ void __launch_bounds__(kRowWarps * 32)
         }
         float mine = 0.0f;
 #pragma unroll
-        for (int j = 0; j < kColumnChunk; ++j) {
-            if (j < count) { // uniform across the warp
+        for (int j = 0; j < kLoopCols; ++j) {
+            if (MaxCols < kColumnChunk || j < count) { // uniform across the warp
                 const float v = warp_sum(acc[j]);
                 if (j == lane) { mine = v; }
             }
@@ -451,10 +454,20 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
         const bool staged =
             tokens <= kStagedTokens && current_device_tier() == DeviceTier::Blackwell;
         const auto gemv = [&]<typename Input, bool Select>(const Input* x) {
-            auto* const kernel = staged ? moe_route_logits_kernel<G, Input, Select, true>
-                                        : moe_route_logits_kernel<G, Input, Select, false>;
-            kernel<<<grid, kRowWarps * 32, 0, stream>>>(x, r, g, experts, tokens, logits_p, done,
-                                                        ids_p, weights_p, shared_p, held, lowrank);
+            auto launch = [&](auto max_cols_tag) {
+                constexpr int kMaxCols = decltype(max_cols_tag)::value;
+                auto* const kernel     = staged ? moe_route_logits_kernel<G, Input, Select, true, kMaxCols>
+                                                : moe_route_logits_kernel<G, Input, Select, false, kMaxCols>;
+                kernel<<<grid, kRowWarps * 32, 0, stream>>>(x, r, g, experts, tokens, logits_p, done,
+                                                            ids_p, weights_p, shared_p, held, lowrank);
+            };
+            if (tokens == 1) {
+                launch(std::integral_constant<int, 1>{});
+            } else if (tokens == 2) {
+                launch(std::integral_constant<int, 2>{});
+            } else {
+                launch(std::integral_constant<int, kColumnChunk>{});
+            }
         };
         if (m.dtype == DType::FP32) {
             const auto* x = static_cast<const float*>(m.data);
