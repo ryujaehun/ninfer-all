@@ -260,19 +260,19 @@ __global__ void __launch_bounds__(kDownWarps * 32)
 // [down; inject] (`rows` of them), each warp a G::kDownSlice-wide slice of every row. A thread loads
 // its rows' weight vectors first and each activation vector once for all of them; every row
 // accumulates in the same order as hc_down_kernel, so the two agree bit for bit.
-template <class G, int T, int Rows = kDownRows>
+template <class G, int T>
 __global__ void __launch_bounds__(kDownWarps * 32)
     hc_down_narrow_kernel(const float* __restrict__ normalized,
                           const __nv_bfloat16* __restrict__ down,
                           const __nv_bfloat16* __restrict__ inject, int rows,
                           float* __restrict__ low, float* __restrict__ inject_weights) {
-    __shared__ float partial[kDownWarps][Rows][T];
-    const int row0 = static_cast<int>(blockIdx.x) * Rows;
+    __shared__ float partial[kDownWarps][kDownRows][T];
+    const int row0 = static_cast<int>(blockIdx.x) * kDownRows;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int first = warp * G::kDownSlice;
-    uint4 w[Rows][G::kDownVectors];
+    uint4 w[kDownRows][G::kDownVectors];
 #pragma unroll
-    for (int r = 0; r < Rows; ++r) {
+    for (int r = 0; r < kDownRows; ++r) {
         const int row = min(row0 + r, rows - 1);
         const __nv_bfloat16* weights =
             row < G::kLowrank ? down + static_cast<std::int64_t>(row) * G::kWidth
@@ -282,7 +282,7 @@ __global__ void __launch_bounds__(kDownWarps * 32)
             w[r][i] = __ldg(reinterpret_cast<const uint4*>(weights + first + 8 * (lane + 32 * i)));
         }
     }
-    float acc[Rows][T] = {};
+    float acc[kDownRows][T] = {};
 #pragma unroll
     for (int i = 0; i < G::kDownVectors; ++i) {
         const int k = first + 8 * (lane + 32 * i);
@@ -291,7 +291,7 @@ __global__ void __launch_bounds__(kDownWarps * 32)
             float x[8];
             load_f32x8(normalized + static_cast<std::int64_t>(j) * G::kWidth + k, x);
 #pragma unroll
-            for (int r = 0; r < Rows; ++r) {
+            for (int r = 0; r < kDownRows; ++r) {
                 float v[8];
                 unpack_bf16x8(w[r][i], v);
 #pragma unroll
@@ -300,7 +300,7 @@ __global__ void __launch_bounds__(kDownWarps * 32)
         }
     }
 #pragma unroll
-    for (int r = 0; r < Rows; ++r) {
+    for (int r = 0; r < kDownRows; ++r) {
 #pragma unroll
         for (int j = 0; j < T; ++j) {
             const float v = warp_sum(acc[r][j]);
@@ -308,7 +308,7 @@ __global__ void __launch_bounds__(kDownWarps * 32)
         }
     }
     __syncthreads();
-    if (threadIdx.x >= Rows * T) { return; }
+    if (threadIdx.x >= kDownRows * T) { return; }
     const int r = threadIdx.x / T, t = threadIdx.x % T;
     const int row = row0 + r;
     if (row >= rows) { return; }
@@ -375,54 +375,6 @@ __global__ void __launch_bounds__(kStreams * 32)
     }
     __syncthreads();
     if (threadIdx.x >= kUpRows * T) { return; }
-    const int row = threadIdx.x / T, j = threadIdx.x % T;
-    float sum = 0.0f;
-#pragma unroll
-    for (int s = 0; s < kStreams; ++s) { sum += gated[s][row][j]; }
-    mixed[static_cast<std::int64_t>(j) * G::kHidden + d0 + row] = __float2bfloat16_rn(sum / kStreams);
-}
-
-// Coalesced 1-warp-per-row up-mix for lowrank == 256 (32 lanes * 8 BF16 = 512 bytes contiguous per
-// row). Each lane keeps its 8 `low` activations per token in registers, avoiding shared staging.
-template <class G, int T>
-__global__ void __launch_bounds__(kStreams * 32)
-    hc_up_mix_coalesced_kernel(const float* __restrict__ normalized,
-                               const float* __restrict__ low,
-                               const __nv_bfloat16* __restrict__ up,
-                               __nv_bfloat16* __restrict__ mixed) {
-    static_assert(G::kLowrank == 32 * 8);
-    constexpr int kRows = kUpRows;
-    __shared__ float gated[kStreams][kRows][T];
-    const int c    = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int d0   = static_cast<int>(blockIdx.x) * kRows;
-    float x[T][8];
-#pragma unroll
-    for (int j = 0; j < T; ++j) {
-        load_f32x8(low + static_cast<std::int64_t>(j) * G::kLowrank + lane * 8, x[j]);
-    }
-    const __nv_bfloat16* stream_up = up + static_cast<std::int64_t>(c * G::kHidden + d0) * G::kLowrank;
-#pragma unroll
-    for (int r = 0; r < kRows; ++r) {
-        const uint4 w =
-            __ldg(reinterpret_cast<const uint4*>(stream_up + static_cast<std::int64_t>(r) * G::kLowrank + lane * 8));
-        float wf[8];
-        unpack_bf16x8(w, wf);
-#pragma unroll
-        for (int j = 0; j < T; ++j) {
-            float acc = 0.0f;
-#pragma unroll
-            for (int e = 0; e < 8; ++e) { acc = fmaf(wf[e], x[j][e], acc); }
-            const float sum = warp_sum(acc);
-            if (lane == 0) {
-                gated[c][r][j] =
-                    sigmoid_f(sum) *
-                    normalized[static_cast<std::int64_t>(j) * G::kWidth + c * G::kHidden + d0 + r];
-            }
-        }
-    }
-    __syncthreads();
-    if (threadIdx.x >= kRows * T) { return; }
     const int row = threadIdx.x / T, j = threadIdx.x % T;
     float sum = 0.0f;
 #pragma unroll
@@ -715,8 +667,7 @@ void narrow_products(const NarrowRead& a, cudaStream_t stream) {
             a.normalized, static_cast<const std::uint8_t*>(a.down),
             static_cast<const std::uint8_t*>(a.inject), a.rows, a.low, a.inject_out);
     } else {
-        constexpr int kRows = G::kHidden == 2048 ? 1 : kDownRows;
-        hc_down_narrow_kernel<G, T, kRows><<<div_up(a.rows, kRows), kDownWarps * 32, 0, stream>>>(
+        hc_down_narrow_kernel<G, T><<<div_up(a.rows, kDownRows), kDownWarps * 32, 0, stream>>>(
             a.normalized, static_cast<const __nv_bfloat16*>(a.down),
             static_cast<const __nv_bfloat16*>(a.inject), a.rows, a.low, a.inject_out);
     }
@@ -724,9 +675,6 @@ void narrow_products(const NarrowRead& a, cudaStream_t stream) {
     if (a.up_q8) {
         hc_up_mix_q8_kernel<G, T><<<G::kHidden / G::kUpQ8Rows, kStreams * 32, 0, stream>>>(
             a.normalized, a.low, static_cast<const std::uint8_t*>(a.up), a.mixed);
-    } else if constexpr (G::kLowrank == 256) {
-        hc_up_mix_coalesced_kernel<G, T><<<G::kHidden / kUpRows, kStreams * 32, 0, stream>>>(
-            a.normalized, a.low, static_cast<const __nv_bfloat16*>(a.up), a.mixed);
     } else {
         hc_up_mix_kernel<G, T><<<G::kHidden / kUpRows, kStreams * 32, 0, stream>>>(
             a.normalized, a.low, static_cast<const __nv_bfloat16*>(a.up), a.mixed);
