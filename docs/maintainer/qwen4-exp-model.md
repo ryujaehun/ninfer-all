@@ -40,8 +40,8 @@ Qwen4-35B-A3B runs the MoE text path at `H` = 2048, `LR` = 256, 16 query heads, 
 value heads, `K` = 8 of 256 experts, `I` = 512 and a PLE embedding of 2048, 16 n-gram heads of 128
 ([guide](../qwen4-35b-a3b.md)); `ngram_embed_rows` takes the row width from the embedding. The Ops
 that hold Flash-Next's widths as compile-time geometry (the router, the native and GGUF experts, the
-CPU expert, the hyper-connections, PLE injection, the sparse attention's groups) carry a second
-geometry selected by the hidden width; the GGUF experts' decode form and Edge0's latent experts
+CPU expert, the hyper-connections, PLE injection, the sparse attention's groups, the GGUF
+experts' decode form) carry a second geometry selected by the hidden width; Edge0's latent experts
 stay at 2560. Its Gated DeltaNet a and b projections have 32 rows, so their GGUF products take the
 vector kernel or a BF16 dequantization instead of the 128-row matrix kernel. The Ops were qualified
 on a synthetic checkpoint of the geometry before the release; the release's GGUF conversions are
@@ -65,10 +65,16 @@ Built and kept experimental, not published:
   FP8 n-gram table, rejected for its 80% larger rows.
 
 DFlash2 drafts from the optional `dflash2` component ([DFlash and DFlash2](dflash.md#qwen38-flash-next)).
+The MTP block drafts through the text component's indexed `proposal` (`proposal/head`, rows by
+hidden, on the head's rank, and `proposal/token_ids`) when the load takes it
+(`LoadOptions::proposal`): the block's mixed state projects into those rows, the arg-max (or the
+sampled draw over the rows expanded to the public vocabulary, -inf elsewhere) maps back to a public
+token id, and the draft's probability is taken over the rows
+([MTP](../qwen3-8-flash-next.md#mtp-speculative-decoding)).
 A loop adapter, the `loop` component or an overlay that `--loop-adapter` attaches, runs the core
 layers again ([§1.12](#112-loop-adapter-loop-looped-qwen38-flash-next)).
 Not supported: DFlash (PixelML's NVFP4 DFlash drafter is a research artifact for vLLM), n-gram copy
-proposals (`--ngram-draft-tokens`), `--lm-head-draft`, a nonzero `--mtp-attention-window`, disk residency of
+proposals (`--ngram-draft-tokens`), a nonzero `--mtp-attention-window`, disk residency of
 native banks. The Windows paths have not been run.
 
 ---
@@ -514,8 +520,17 @@ run order; the stored layers stay the model's.
   (`ops::moe_route` with a logit delta). A visit with shared-expert updates leaves the shared
   expert out of the routed call and adds its own run of it, gate and up with their updates in FP32,
   times the expert's sigmoid score (`ops::moe_experts_add_scaled`).
+- **Delta scale.** `delta_scale: rms_match` in the loop config
+  ([Looped Qwen4-35B-A3B](../looped-qwen.md#looped-qwen4-35b-a3b); without the key the scale is
+  `raw`) makes the entry and the mixers add `tanh(g) d rms(v) / rms(d)` for each stream, `d` the
+  low-rank delta and `v` the anchor or the mixer's stack, where the raw form adds `g d`
+  (`ops::LoopDeltaScale`). The matched form takes two launches: the product `d` in the summation
+  order of the raw kernels, then one block for each column and stream, which sums both squares,
+  scales and adds. The entry keeps `d` in its output; a mixer keeps it in an FP32 workspace plane
+  of at most 256 columns and takes a wider call 256 columns at a time. A config with `lora_rank` 0
+  has no projection, router or shared-expert updates, and its visits run the base plans.
 - **Pass planes.** A call keeps its columns' anchor, previous exit and pass-0 exit (FP32 `[W, columns]`,
-  `W` = 10,240) and its mixers' products; spans keep them per token. LoopCD's weight is a device
+  `W` = 10,240, or 8,192 at hidden 2048) and its mixers' products; spans keep them per token. LoopCD's weight is a device
   value per sequence, zero for a request with thinking off (`Executor::set_loop_cd`); the sequence
   records the choice in its snapshots and images, and the Engine core reuses a context only with
   the same choice.
@@ -597,7 +612,7 @@ store, since its values enter every layer's state.
 |---|---:|---:|---|
 | `gguf_iq4_nl` | 90 (five 32-value blocks of an FP16 scale and 16 bytes of IQ4_NL codes) | 28.8 GB | the GSQ-RCO releases' shard 2, imported byte for byte; the published table |
 | `fp8_e4m3fn_row_fp16` | 162 (160 E4M3FN codes and an FP16 scale) | 51.8 GB | written from the HF BF16 shards, or Edge0's `ple-fp8.gguf` byte for byte; Edge0's published table |
-| `bf16` | 320 | 102.4 GB | reference |
+| `bf16` | 320 (256 for Qwen4-35B-A3B's 128 values) | 102.4 GB (41.0 GB) | a BF16 table GGUF, imported byte for byte; Qwen4-35B-A3B's recommended table |
 
 A model either stores the rows itself or names a table artifact, a `.ninfer` with the `ngram` component alone that
 every quantization of the model shares (GSQ ships the same IQ4_NL table with every release, the Coder build's

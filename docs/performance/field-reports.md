@@ -21,6 +21,9 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 4090, 24 GB | Windows 11, WSL2 | Inkling 2 Mini GSQ-RCO IQ3_S | an 8,192-token prompt with experts on the GPU, across restarts | [RTX 4090: WSL2](#rtx-4090-wsl2) |
 | RTX 4080 SUPER, 16 GB | Linux | Inkling 2 Mini UD-Q3_K_XL | no speculation, DSpark and DFlash2 with 512- and 4,096-token prompts | [RTX 4080 SUPER](#rtx-4080-super-inkling-2-speculation) |
 | RTX 4090 D, 48 GB; RTX 5090, 32 GB | Windows | Edge0-145B NVFP4 | experts in host memory with and without CUDA Graphs, two expert-cache sizes | [RTX 4090 D and RTX 5090](#rtx-4090-d-and-rtx-5090-edge0-under-windows) |
+| Tesla T4, 16 GB | not given | none (synthetic BF16 inputs) | the grouped BF16 GEMV of #602 before and after: 576 cases against an FP64 dot, kernel times | [Tesla T4](#tesla-t4-grouped-bf16-gemv) |
+| RTX 3060, 12 GB | Windows 11 | Qwen4-35B-A3B UD-Q4_K_M, UD-IQ4_XS | experts in host memory with and without CUDA Graphs over two releases | [RTX 3060: Qwen4-35B-A3B](#rtx-3060-qwen4-35b-a3b-under-windows) |
+| RTX 5070, 12 GB | Linux | Qwen4-35B-A3B GSQ-RCO IQ3_S | experts in host memory without drafts, with DFlash2 and with MTP, two releases | [RTX 5070: Qwen4-35B-A3B](#rtx-5070-qwen4-35b-a3b-with-host-experts) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -652,6 +655,93 @@ At 4,096 tokens the three DFlash2 decode samples ranged from 304.77 to 305.92 to
 4,096 tokens both drafters measured 11.4-11.8% less prefill than no speculation; at 512 the three
 are within 0.7%. One workload of synthetic text at one sampling setting; the
 [Inkling 2 guide](../inkling2.md#dflash2) has where each drafter leads.
+
+## Tesla T4: grouped BF16 GEMV
+
+Reported by @uos1231234 in
+[iamwavecut/ninfer-all#565](https://github.com/iamwavecut/ninfer-all/issues/565), 3 December 2026.
+
+- Tesla T4 (`sm_75`), nvcc 13.0.88.
+- The grouped BF16 GEMV kernel built from the merge of
+  [#602](https://github.com/iamwavecut/ninfer-all/pull/602) (`5c1762c`) and from its first parent
+  (`4b98b2e`).
+
+Six product layouts, K of 1,024, 2,560 and 5,120, widths 1 to 16 and BF16 and FP32 outputs: all
+576 cases matched byte for byte between the two builds and matched a CPU FP64 dot product rounded
+to the output type. The inputs were synthetic BF16 values, exact multiples of 1/32 (seed 565602).
+All 32 instantiations went from a 104-byte stack frame to none.
+
+Median kernel times at K 2,560 for products of 32, 32, 640 and 50 rows, CUDA events over 4,000
+launches an arm after a warm-up, four alternating rounds:
+
+| Width | Before (µs) | After (µs) |
+|---:|---:|---:|
+| 1 | 29.305 | 10.206 |
+| 4 | 31.738 | 21.026 |
+| 16 | 84.778 | 74.493 |
+
+At width 16 the smaller layouts, products of 7 and 33 rows and of 64 and 64, took 1.84% and 2.67%
+longer. One card; end-to-end decode was not measured.
+
+## RTX 3060: Qwen4-35B-A3B under Windows
+
+Reported by @brettcampbell22 in
+[iamwavecut/ninfer-all#357](https://github.com/iamwavecut/ninfer-all/issues/357), 5 December 2026.
+
+- RTX 3060 12 GB (`sm_86`, PCIe 4.0 x16), driver 591.59, WDDM, hardware-accelerated GPU scheduling
+  unset; Windows 11 Pro (build 26300), Core i5-11500, 64 GB of RAM. The second report names the
+  card "RTX 3060 Laptop GPU (12 GB)".
+- The Windows x64 CUDA 13.4 packages of releases 2026-12-05.1 (`09d8227`) and 2026-12-05.6
+  (`009f86c`).
+- The published UD-Q4_K_M and UD-IQ4_XS artifacts and the IQ4_NL n-gram table, checked against
+  `SHA256SUMS`.
+
+On 2026-12-05.1, with experts in host memory and CUDA Graphs on, the server stopped in its warm-up
+before it listened (the device wait report fired after 120 s), with the defaults as well as with
+this command:
+
+```powershell
+ninfer-serve Qwen4-35B-A3B-UD-Q4_K_M-ninfer-v3.ninfer --model-id qwen4 --max-context 8192 --device 0 `
+  --expert-residency host --ngram-table Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer `
+  --spec none --expert-cache-mib 2048
+```
+
+`--no-cuda-graph` served. 2026-12-05.6 serves with graphs
+([#638](https://github.com/iamwavecut/ninfer-all/pull/638)): the UD-IQ4_XS artifact, experts in
+host memory, MTP with two drafts, the table in RAM; `CUDA graphs ready` took 751 ms and the server
+loaded in 28 to 52 s, also with a [loop adapter](../looped-qwen.md) of three passes. The reporter
+gives ranges over their requests, without prompt lengths:
+
+| Release | CUDA Graphs | Decode (tok/s) | Prompt (tok/s) |
+|---|---|---:|---:|
+| 2026-12-05.1 | `--no-cuda-graph` | 56 to 61 | about 1,600 to 1,700 |
+| 2026-12-05.6 | on | 64 to 79 | about 1,600 to 1,700 |
+
+## RTX 5070: Qwen4-35B-A3B with host experts
+
+Reported by @dev-gvs in
+[iamwavecut/ninfer-all#693](https://github.com/iamwavecut/ninfer-all/issues/693), 7 December 2026.
+
+- RTX 5070 12 GB (48 SMs, 250 W, PCIe 4.0 x16), driver 620.85.02, about 990 MiB held by the desktop;
+  Ryzen 9 9950X, 96 GB of RAM, Linux 7.3.7.
+- The `cuda13.4` images of releases 2026-12-07.3 (`eed2211`) and 2026-12-07.4 (`ccc2d1e`).
+- GSQ-RCO IQ3_S with experts and embeddings in host memory, the IQ4_NL n-gram table in RAM,
+  `--kv-dtype rk8v4 --kv-resident 8192 --max-context 409600`; the drafted runs add
+  `--lookup-ngram 8 --lookup-draft-tokens 7`.
+
+One prompt of 384 greedy tokens, which both releases answer with the same text in the same rounds,
+mean of two runs:
+
+| Drafts | 2026-12-07.3 (tok/s) | 2026-12-07.4 (tok/s) |
+|---|---:|---:|
+| none | 152.6 | 148.1 |
+| DFlash2, 6 tokens, `--draft-min-p 0.6` | 322.9 | 291.8 |
+| MTP, 3 tokens, `--draft-min-p 0.5` | 310.6 | 290.1 |
+
+The loss without drafts comes from the hyper-connection reads, which 2026-12-07.4 moved to
+thread-block clusters on every Blackwell card: on this card they are slower at one token. The card's
+[device profile](../device-profiles.md#what-is-calibrated) now names the earlier launches where they
+measured faster. The loss with drafts did not appear on two rented RTX 5070s.
 
 ## Send a report
 

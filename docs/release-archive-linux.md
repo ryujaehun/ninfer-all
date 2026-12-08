@@ -30,7 +30,7 @@ The CUDA 12 build applies a glibc 2.41 exception-declaration patch to NVIDIA hea
 
 ## Debian runtime
 
-CI builds on Debian 13 (glibc 2.41). CUDA runtime libraries are included under `backends/cuda12/` or `backends/cuda13/`, with NVIDIA's EULA. FFmpeg, dav1d and Mbed TLS are linked into the runtime (see [media libraries](#media-libraries)).
+CI builds on Debian 13 (glibc 2.41). The CUDA runtime, cuBLAS, FFmpeg, dav1d and Mbed TLS are linked into the runtime library under `backends/cuda12/` or `backends/cuda13/`, which also holds NVIDIA's EULA (see [media libraries](#media-libraries)).
 The other libraries stay dynamically linked: glibc, the GCC runtime and zlib, whose SONAMEs
 (`libc.so.6`, `libstdc++.so.6`, `libz.so.1`) Debian and Ubuntu keep across releases. A newer distribution needs its own packages of these libraries and a glibc no older than
 the build host's. Local builds can use another Debian-family host; check `BUILD-INFO.json`.
@@ -53,6 +53,14 @@ one private runtime from the selected backend directory. All commands share that
 images. Keep `backends/` and `help/` beside the executables when moving the installation.
 `--help` and `--version` work without a driver. NVIDIA libraries remain subject to the
 `NVIDIA-CUDA-EULA.txt` in their backend directory, separately from NInfer's Apache-2.0 licence.
+
+On a GeForce card, `nvidia-application-profile.json` lets NInfer's processes run at the card's P0
+memory clock instead of P2
+([GeForce memory clocks](https://github.com/iamwavecut/ninfer-all/blob/master/docs/gpus.md#geforce-memory-clocks)):
+
+```bash
+sudo install -D -m 644 nvidia-application-profile.json /etc/nvidia/nvidia-application-profiles-rc.d/50-ninfer
+```
 
 ## Media libraries
 

@@ -1024,6 +1024,34 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const MtpConfig& mtp,
     return out;
 }
 
+// The artifact's indexed proposal head over the public tokens, for the drafts of the MTP block or
+// the DFlash2 drafter, whose final hidden (`input`) it reads.
+ProposalWeights bind_proposal(Bindings& b, const TextConfig& c, std::uint32_t public_tokens,
+                              const std::string& input) {
+    const auto& proposal = b.binder.reader().directory().component("text").proposal;
+    if (!proposal) {
+        throw artifact::ArtifactError("--lm-head-draft: the artifact stores no proposal head");
+    }
+    if (!proposal->indexed || proposal->rows < 2 || proposal->rows > public_tokens) {
+        throw artifact::ArtifactError(
+            "the proposal head must index 2 to " + std::to_string(public_tokens) +
+            " public tokens");
+    }
+    ProposalWeights out;
+    out.rows      = static_cast<std::uint32_t>(proposal->rows);
+    out.head      = b.parameter("proposal/head", {proposal->rows, c.hidden_size}, {input});
+    out.token_ids = b.direct("proposal/token_ids", {proposal->rows}, QType::INT32);
+    std::set<std::int32_t> unique;
+    for (const auto id :
+         b.binder.values(b.at(out.token_ids).reference.binding, QType::INT32).integers()) {
+        if (id < 0 || std::uint32_t(id) >= public_tokens || !unique.insert(id).second) {
+            throw artifact::ArtifactError(
+                "proposal token IDs must be unique and in the public domain");
+        }
+    }
+    return out;
+}
+
 // Every parameter a layer owns, which moves with it to its stage.
 std::vector<WeightId> layer_weights(const LayerWeights& layer, bool with_experts) {
     std::vector<WeightId> out;
@@ -1127,6 +1155,7 @@ std::vector<WeightId> dflash2_parameters(const DFlash2Weights& d) {
                     l.context_value, l.query_norm, l.key_norm, l.output, l.gate, l.up, l.down,
                     l.attention_base, l.attention_projection, l.mlp_base, l.mlp_projection});
     }
+    if (d.proposal) { out.insert(out.end(), {d.proposal->head, d.proposal->token_ids}); }
     return out;
 }
 
@@ -1134,6 +1163,7 @@ std::vector<WeightId> mtp_parameters(const MtpWeights& mtp, bool with_experts) {
     std::vector<WeightId> out = layer_weights(mtp.layer, with_experts);
     out.insert(out.end(), {mtp.embedding_norm, mtp.hidden_norm, mtp.fc_embedding, mtp.fc_hidden,
                            mtp.final_mixer.norm, mtp.final_mixer.down, mtp.final_mixer.up});
+    if (mtp.proposal) { out.insert(out.end(), {mtp.proposal->head, mtp.proposal->token_ids}); }
     return out;
 }
 
@@ -1274,6 +1304,7 @@ std::vector<double> default_tensor_split(const artifact::Reader& reader, const L
         reader,
         [&](std::string_view name) {
             return name.starts_with("text/") || (options.mtp && name.starts_with("mtp/")) ||
+                   (options.proposal && name.starts_with("proposal/")) ||
                    (options.dflash2 && name.starts_with("dflash2/")) ||
                    (options.vision && name.starts_with("vision/"));
         },
@@ -1427,6 +1458,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         vision_config = qwen3_5::parse_vision_config(reader.directory());
     }
+    if (options.proposal && !options.mtp && !options.dflash2) {
+        throw std::invalid_argument("--lm-head-draft drafts with the MTP block or the DFlash2 "
+                                    "drafter (--spec mtp|dflash2)");
+    }
     std::optional<MtpConfig> mtp_config;
     if (options.mtp) {
         const auto& components = reader.directory().components;
@@ -1462,12 +1497,18 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     Bindings b(binder);
 
     TextWeights weights;
-    weights.token_embedding =
-        b.parameter("text/token_embedding", {config.vocab_size, config.hidden_size});
+    if (options.host_embedding && tensor_parallel) {
+        throw std::invalid_argument(family + ": --embedding-residency host runs on one device or "
+                                             "pipeline stages, not with --tensor-parallel");
+    }
+    weights.token_embedding = b.parameter(
+        "text/token_embedding", {config.vocab_size, config.hidden_size}, {}, {},
+        options.host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
     std::vector<std::string> head_uses{"text/final_hidden"};
     if (mtp_config) { head_uses.emplace_back("mtp/final_hidden"); }
+    if (dflash2_config && !options.proposal) { head_uses.emplace_back("dflash2/final_hidden"); }
     if (tensor_parallel) {
-        // Every rank projects its rows of the head, for the text and for the MTP block's drafts,
+        // Every rank projects its rows of the head for the text and the shared draft heads,
         // in proportion to the split and ending on the head's stored row bounds and on whole
         // 128-row tiles of a GGUF head's matrix product. A prompt pass with logits of hundreds of
         // positions projects them with the whole head on rank 0 instead (below): gathering the
@@ -1486,8 +1527,6 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         head_uses = {"text/final_hidden"};
     }
-    // DFlash2 drafts project through the whole head, on the first device under tensor parallelism.
-    if (dflash2_config) { head_uses.emplace_back("dflash2/final_hidden"); }
     weights.output_head = b.parameter("text/output_head", {config.vocab_size, config.hidden_size},
                                       std::move(head_uses));
     weights.final_mixer = bind_hc(b, config, "text/final_mixer/", false);
@@ -1568,14 +1607,29 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         if (config.loop) { weights.rank_loop.push_back(bind_loop(b, config, rank, &share)); }
     }
     std::optional<MtpWeights> mtp_weights;
-    if (mtp_config) { mtp_weights = bind_mtp(b, config, *mtp_config, options.experts, {}); }
+    if (mtp_config) {
+        mtp_weights = bind_mtp(b, config, *mtp_config, options.experts, {});
+        if (options.proposal) {
+            mtp_weights->proposal =
+                bind_proposal(b, config, resources.public_token_count, "mtp/final_hidden");
+        }
+    }
     std::optional<DFlash2Weights> dflash2_weights;
-    if (dflash2_config) { dflash2_weights = bind_dflash2(b, config, *dflash2_config); }
-    // The tower stays on rank 0, with the token embedding its output joins.
+    if (dflash2_config) {
+        dflash2_weights = bind_dflash2(b, config, *dflash2_config);
+        if (options.proposal) {
+            dflash2_weights->proposal =
+                bind_proposal(b, config, resources.public_token_count, "dflash2/final_hidden");
+        }
+    }
+    // The tower stays on rank 0, with the token embedding its output joins, or in pinned host
+    // memory when streamed through an overlay window (--vision-residency overlay).
     std::optional<qwen3_5::VisionWeights> vision_weights;
     if (vision_config) {
+        const auto vision_residency =
+            options.vision_overlay ? artifact::Residency::Pinned : artifact::Residency::Device;
         vision_weights = qwen3_5::loading::bind_vision(b, *vision_config, config.hidden_size,
-                                                       artifact::Residency::Device);
+                                                       vision_residency);
     }
 
     // The stage split: what was asked, or the even split of the bytes each device would hold.
@@ -1687,6 +1741,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
          .device_shortage_hint =
              qwen3_5::loading::device_experts_hint(options.experts, !config.dense())});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
+    std::optional<qwen3_5::VisionOverlayLayout> vision_overlay;
+    if (vision_weights && options.vision_overlay) {
+        vision_overlay = qwen3_5::loading::vision_overlay_layout(*vision_weights, bound,
+                                                                 backing.pinned_block());
+    }
     LoadOptions settled = options;
     settle_host_experts(weights, mtp_weights, bound, settled, backing);
     auto model           = std::unique_ptr<Model>(
@@ -1696,6 +1755,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->replicas_       = qwen3_5::AuxiliaryReplicas(model->bound_, device);
     model->vision_config_  = std::move(vision_config);
     model->vision_weights_ = std::move(vision_weights);
+    model->vision_overlay_ = std::move(vision_overlay);
     model->mtp_config_     = std::move(mtp_config);
     model->mtp_weights_    = std::move(mtp_weights);
     model->dflash2_config_  = std::move(dflash2_config);

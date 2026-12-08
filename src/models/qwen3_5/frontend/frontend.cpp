@@ -7,6 +7,7 @@
 #include "models/qwen3_5/frontend/deepseek_output.h"
 #include "models/qwen3_5/frontend/flint_output.h"
 #include "models/qwen3_5/frontend/gemma_output.h"
+#include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/inkling_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/processor.h"
@@ -984,6 +985,17 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
         sampling.non_thinking = sampling.thinking;
         return with_post_thinking(sampling);
     }
+    if (architecture == Architecture::Hy4Flash) {
+        // Hy4-Flash's generation_config.json (temperature 0.9, top_p 1.0, top_k -1).
+        sampling.thinking      = {.temperature       = 0.9F,
+                                  .top_k             = kSamplingTopKCap,
+                                  .top_p             = 1.0F,
+                                  .min_p             = 0.0F,
+                                  .presence_penalty  = 0.0F,
+                                  .frequency_penalty = 0.0F};
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
+    }
     if (architecture == Architecture::DeepSeekV41) {
         // DeepSeek-V4.1's recommended sampling (temperature 1.0, top_p 1.0), thinking or not,
         // with top_k held at the 64 candidates the sampler keeps.
@@ -1030,12 +1042,14 @@ public:
                                     options.architecture != Architecture::Gemma4 &&
                                         options.architecture != Architecture::Flint &&
                                         options.architecture != Architecture::DeepSeekV41 &&
-                                        options.architecture != Architecture::Inkling2)),
+                                        options.architecture != Architecture::Inkling2 &&
+                                        options.architecture != Architecture::Hy4Flash)),
           tokenizer(resources.tokenizer),
           processor(!options.vision_enabled                             ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Gemma4      ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::DeepSeekV41 ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Inkling2    ? fi::ProcessorOptions{}
+                    : options.architecture == Architecture::Hy4Flash    ? fi::ProcessorOptions{}
                                                                         : processor_options(resources)),
           vision_enabled(options.vision_enabled), max_context(options.max_context),
           automatic_long_anchors(options.automatic_long_anchors),
@@ -1076,8 +1090,10 @@ public:
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
         }
-        const std::uint64_t vision_tokens =
-            std::min<std::uint64_t>(options.max_context, kMaximumPromptVisionTokens);
+        // A prompt's media count against its context and the live-byte account only: their merged
+        // tokens are prompt tokens, and their prepared patches, all referenced until the request's
+        // tower has run, take at most the live-byte capacity, which holds at least one item.
+        const std::uint64_t vision_tokens = options.max_context;
         // Raw patches per soft token and values per patch: Gemma 4 pools 3 x 3 patches of
         // 3 x 16 x 16, DeepSeek-V4.1 merges 3 x 3 of 3 x 14 x 14, Inkling 2 2 x 2 of 3 x 20 x 20,
         // Qwen 2 x 2 of 2 x 3 x 16 x 16.
@@ -1094,15 +1110,21 @@ public:
         processor.max_vision_tokens = vision_tokens;
         processor.max_raw_patches   = vision_tokens * patches_per_token;
         if (vision_enabled) {
-            const std::uint64_t minimum_live =
-                processor.max_raw_patches * patch_features * sizeof(std::uint16_t);
-            if (minimum_live > options.media_live_bytes) {
+            processor.max_patch_bytes = options.media_live_bytes;
+            const std::uint64_t token_bytes =
+                patches_per_token * patch_features * sizeof(std::uint16_t);
+            const std::uint64_t item_tokens =
+                std::min<std::uint64_t>(vision_tokens, kMaximumVisionItemTokens);
+            if (item_tokens * token_bytes > options.media_live_bytes) {
                 throw std::invalid_argument(
-                    "media live-byte capacity cannot hold the maximum supported Vision prompt");
+                    "the media live-byte capacity (--media-live-mib) cannot hold one Vision item "
+                    "of " + std::to_string(item_tokens) + " merged tokens (" +
+                    std::to_string((item_tokens * token_bytes + (1ULL << 20) - 1) >> 20) +
+                    " MiB)");
             }
             media_cache = std::make_shared<fi::MediaPreprocessCache>(
                 options.media_cache_bytes, options.media_live_bytes,
-                options.media_preprocess_threads, static_cast<std::size_t>(minimum_live));
+                options.media_preprocess_threads);
         }
         if (!tokenizer || resources.public_token_count != tokenizer->vocab_size()) {
             throw std::invalid_argument(
@@ -1179,6 +1201,15 @@ public:
             }
             thinking_control_tokens =
                 std::make_shared<const std::vector<TokenId>>(std::move(encoded));
+            return;
+        }
+        if (options.architecture == Architecture::Hy4Flash) {
+            hy4 = std::make_shared<const fi::Hy4Markers>(fi::Hy4Markers::from(*tokenizer));
+            if (hy4->think_close < 0) {
+                throw std::invalid_argument("Hy4-Flash's tokenizer lacks its </think:opensource> marker");
+            }
+            thinking_control_tokens = model_close_control(options, *tokenizer, defaults,
+                                                          fi::kHy4ThinkClose, hy4->think_close);
             return;
         }
         if (options.architecture == Architecture::DeepSeekV41) {
@@ -1267,6 +1298,7 @@ public:
                : flint    ? fi::ToolCallSyntax::Flint
                : deepseek ? fi::ToolCallSyntax::DeepSeek
                : inkling  ? fi::ToolCallSyntax::Inkling
+               : hy4      ? fi::ToolCallSyntax::Hy4
                           : fi::ToolCallSyntax::Qwen;
     }
 
@@ -1297,6 +1329,7 @@ public:
     // Qwen4's </think> token, which closes the reasoning whatever follows it; empty for a template
     // that writes Qwen3.5's spaced close and for the other dialects.
     std::optional<TokenId> compact_close;
+    std::shared_ptr<const fi::Hy4Markers> hy4; // the Hy4-Flash dialect, null for Qwen
     bool ngram_sources_enabled = false;
     bool ngram_archive_enabled = false;
     std::vector<TokenId> ngram_think_open, ngram_think_close;
@@ -2104,7 +2137,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                          prompt.data_->starts_in_reasoning, thinking,
                          impl_->thinking_control_tokens, prompt.data_->tool_call_output,
                          std::move(grammar), impl_->gemma, impl_->flint, impl_->deepseek,
-                         impl_->inkling, std::move(filter), impl_->compact_close);
+                         impl_->inkling, std::move(filter), impl_->compact_close, impl_->hy4);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

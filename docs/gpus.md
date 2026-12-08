@@ -53,6 +53,27 @@ Measured, one request; context in tokens is the largest `--max-context` the serv
 Gemma 4 26B-A4B does not fit 12 GB, the 31B does not fit 16 GB, and IQ3_S does not fit 11 GB: their
 weights alone are larger.
 
+## GeForce memory clocks
+
+The Linux driver keeps a CUDA process on a GeForce card at its P2 memory clock unless an
+application profile sets `0x166c5e` (CudaNoStablePerfLimit) to 0 for it. The Docker images install
+that profile for NInfer's executables as `/etc/nvidia/nvidia-application-profiles-rc.d/50-ninfer`;
+the driver reads it from the container's file system. For a native installation, copy
+`nvidia-application-profile.json` (`scripts/` in the source tree, the top directory of a release
+archive) to the same place, or for one user to `~/.nv/nvidia-application-profiles-rc.d/50-ninfer`.
+The driver reads the file when a process starts; nothing else changes.
+
+```bash
+sudo install -D -m 644 nvidia-application-profile.json /etc/nvidia/nvidia-application-profiles-rc.d/50-ninfer
+```
+
+With driver 615.71.09 the profile moved an RTX 5090 (575 W) from 13,801 to 14,001 MHz (P0) and an
+RTX 3090 (390 W) from 9,501 to 9,751 MHz. Decoding Qwen4-35B-A3B UD-Q4_K_M on the RTX 5090, one run
+each with and without: 264.3 instead of 262.1 tok/s without drafts, 408.9 instead of 407.7 with
+MTP, 545.7 instead of 538.8 with DFlash2 (+0.3% to +1.7% over six runs of a two-turn chat). On the
+RTX 3090, UD-IQ1_S without drafts, 2,048 tokens, three alternating pairs: 185.5 instead of
+184.1 tok/s on average, from -0.6% to +1.6% a pair. The written tokens do not change.
+
 ## Cards
 
 Desktop, workstation and data-center cards with 8 GB or more; a laptop GPU is listed only when the
@@ -71,7 +92,7 @@ means the card calibrates once at its first start.
 | ⬜ | RTX 5090 D V2 | 24 GB | GeForce | ✓ | |
 | ✅ | RTX 5080 | 16 GB | GeForce | ✓ | IQ3_S under WSL2 ([field report](performance/field-reports.md#rtx-5080-wsl2)), Inkling 2 Mini (experts in host memory, also under WSL2 in that report) |
 | ✅ | RTX 5070 Ti | 16 GB | GeForce | ✓ | IQ3_S, Swift 1.5 IQ3_S ([field report](performance/field-reports.md#rtx-5070-ti-windows-11)) |
-| ✅ | RTX 5070 | 12 GB | GeForce | ✓ | Inkling 2 Mini (experts in host memory; under Windows in a [field report](performance/field-reports.md#rtx-5070-and-rtx-5060-ti-windows)) |
+| ✅ | RTX 5070 | 12 GB | GeForce | ✓ | Inkling 2 Mini (experts in host memory; under Windows in a [field report](performance/field-reports.md#rtx-5070-and-rtx-5060-ti-windows)); Qwen4-35B-A3B GSQ-RCO IQ3_S (experts in host memory, [field report](performance/field-reports.md#rtx-5070-qwen4-35b-a3b-with-host-experts)) |
 | ✅ | RTX 5060 Ti | 16 / 8 GB | GeForce | ✓ | Qwen3.8-27B NVFP4 with tensor parallelism over two and four cards ([field report](performance/field-reports.md#rtx-5060-ti-two-and-four-cards)); Inkling 2 Mini on the 16 GB card (experts in host memory; under Windows in a [field report](performance/field-reports.md#rtx-5070-and-rtx-5060-ti-windows)) |
 | ✅ | RTX 5060 | 8 GB | GeForce | ✓ | Inkling 2 Mini (experts in host memory, on disk) |
 | ⬜ | RTX 5050 | 8 GB | GeForce | | |
@@ -123,7 +144,7 @@ means the card calibrates once at its first start.
 | ✅ | RTX 3070 Ti | 8 GB | GeForce | ✓ | Inkling 2 Mini under Windows 11 (experts in host memory; [field report](performance/field-reports.md#rtx-3070-ti-windows-11)) |
 | ⬜ | RTX 3070 | 8 GB | GeForce | ✓ | |
 | ✅ | RTX 3060 Ti | 8 GB | GeForce | ✓ | Bonsai 2, Flash-Next (experts in host memory, on disk) |
-| ✅ | RTX 3060 | 12 GB | GeForce | ✓ | Bonsai 2, IQ3_S, Flash-Next (experts in host memory, on disk), Inkling 2 Mini (experts in host memory; under WSL2 in a [field report](performance/field-reports.md#rtx-3060-wsl2)) |
+| ✅ | RTX 3060 | 12 GB | GeForce | ✓ | Bonsai 2, IQ3_S, Flash-Next (experts in host memory, on disk), Inkling 2 Mini (experts in host memory; under WSL2 in a [field report](performance/field-reports.md#rtx-3060-wsl2)), Qwen4-35B-A3B (experts in host memory under Windows in a [field report](performance/field-reports.md#rtx-3060-qwen4-35b-a3b-under-windows)) |
 | ⬜ | RTX 3060 | 8 GB | GeForce | the 12 GB card's (28 SMs) | |
 | ⬜ | RTX 3050 | 8 GB | GeForce | ✓ | |
 | ✅ | RTX A6000 | 48 GB | Workstation | ✓ | Flash-Next (experts on the GPU, in host memory, on disk), Inkling 2 Mini, [Qwen4-35B-A3B](qwen4-35b-a3b.md#checks-on-the-release) |
@@ -165,7 +186,7 @@ means the card calibrates once at its first start.
 | ⬜ | Quadro RTX 5000 | 16 GB | Workstation | | |
 | ⬜ | Quadro RTX 4000 | 8 GB | Workstation | ✓ | |
 | ⬜ | T1000 | 8 GB | Workstation | | no tensor cores; whether the `75` build runs on it is unknown |
-| ⬜ | Tesla T4 | 16 GB | Data center | ✓ | |
+| ⬜ | Tesla T4 | 16 GB | Data center | ✓ | no model; the grouped BF16 GEMV of #602 ([field report](performance/field-reports.md#tesla-t4-grouped-bf16-gemv)) |
 | ✅ | Tesla T10 | 16 GB | Data center | | Inkling 2 Mini over two cards without peer access ([field report](performance/field-reports.md#tesla-t10-two-cards)) |
 
 ### Volta (7.0, build `70` with CUDA 12.8 or 12.9, built from source)
