@@ -18,10 +18,12 @@ Up to three layers answer, per route key:
 1. **Your profile file.** `$NINFER_DEVICE_PROFILES`, else `$XDG_CACHE_HOME/ninfer/device-profiles.json`,
    else `~/.cache/ninfer/device-profiles.json` (`%LOCALAPPDATA%\ninfer\device-profiles.json` on
    Windows). `--device-profile-path` names another file.
-2. **The built-in table.** Profiles measured on 67 GPU models ship inside the binary
+2. **The built-in table.** Profiles measured on 69 GPU models ship inside the binary
    (`src/runtime/engine/device_profiles.json`); the Profile column of the [card
    tables](gpus.md#cards) shows which. Each desktop, workstation and data-center entry was measured
-   at the card's default power limit. 48 entries were measured on November 23, 2026 by the release
+   at the card's default power limit. Two Pascal entries (GTX 1080 Ti at 250 W and Tesla P40 at
+   250 W, 55 routed keys each) were measured on December 8, 2026 by a `61` build on CUDA 12.8.
+   48 entries were measured on November 23, 2026 by the release
    image of master 5342f9f, whose one executable serves every card (`cuda13.4` with
    `75;80;86;89;120a`; `cuda12.9` with `70` for the Tesla V100-SXM2-32GB), with that build's route
    catalog. 11 were measured on November 24, 2026 the same way by the release image of master
@@ -181,6 +183,29 @@ Some launch sizes follow the device directly and need no profile:
 - **Wave counts.** The chunked GDN output kernel and the sparse-MoE prefill size their grids from the
   SM count and the kernel's occupancy, and the small-T attention holds its split count to whole waves
   of the device.
+
+## Projection, sparse attention and expert candidates
+
+The following profile entries are available for qualification. The built-in profiles use the
+compiled routes for these entries. Start from an explicit profile file produced by `ninfer-calibrate --out PATH`. Add the candidate
+only after comparing it with the compiled route on the same GPU, shape and workload. Each rank and pipeline
+stage reads the profile of the device executing the Op.
+
+| Key | Band axis and schedules |
+| --- | --- |
+| `bf16_projection/<output>/<N>x<K>/<stride>` | Token count. `lt` selects a zero-workspace cuBLASLt algorithm for an aligned BF16 product with FP32 accumulation. The output is `bf16` or `fp32`. The candidate applies to native BF16 projections, GGUF's dequantized projections and wide hyper-connection products on Ampere and newer. Graph capture reuses a plan prepared on the same device by an eager call, or takes the existing GEMM. |
+| `gguf_matrix_tile/<type>/<N>x<K>` | Token count. `16`, `32`, `64` or `128` select the number of columns per MMQ tile. `type` is the GGUF block type ID, for example 8 for Q8_0 and 23 for IQ4_XS. The same geometry drives the fixup query and the launch. |
+| `gguf_moe_tile/<type>/<N>x<K>/<active>` | Upper-bound average pairs per expert, rounded up. `active` is the call's upper bound on active experts. The same tile values apply to the routed Q8 activation path. `gguf_moe_tile_fp4` uses the same key suffix for routed FP4 activations on Blackwell. Eligibility depends on the type, row geometry and device. The tile's existing async loader checks also apply. |
+| `gguf_moe_reduce/<hidden>/<top>/<scaled-or-unscaled>` | Token count. `vec2`, `vec4` or `vec4_128` load two or four adjacent down rows per thread before weighting and rounding each pair. The last schedule uses 128 threads per block. The shared expert has `top=1`. |
+| `gguf_latent_reduce/<width>/<groups>/<scaled-or-unscaled>` | Token count. `vec4` loads four adjacent rows before the per-pair fixed-point addition to the selected latent group. |
+| `sparse_attention/<format>/<page>/<heads>x<group>/<split-or-simt>` | Token count. `packed` selects FP16-pair decoding in the SIMT path for `int8` or `rk8v4`. `scalar` selects the corresponding FP32-product decode in the same path. `page` is 64 for resident pages or 4 for the stream pool. `heads` counts local KV heads and `group` counts query heads per local KV head. `split` applies to up to eight queries. |
+| `hyper_connection_prompt/q8_0/<hidden>` | Token count above eight. `grouped` shares each load of the normalized stack across Q8_0 inject rows. `fused` computes the ordered injection partials while the normalized stack is in shared memory. The wide path reuses its FP32 low-rank scratch for those partials. |
+
+The sparse-attention and hyper-connection keys cover the Qwen4 and Flash-Next contracts where the
+corresponding Ops exist. Dense attention's existing packed INT8 value route shares the codec.
+The GGUF tile keys also apply to other model families where their projections reach MMQ. The
+fixed-point reduction keys apply to Flash-Next, Qwen4 and Edge0 GGUF expert banks where those Ops
+materialize the down products; decode and CPU expert products keep their own routes.
 
 ## SparseMoe policy keys
 
