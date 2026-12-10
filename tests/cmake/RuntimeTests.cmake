@@ -55,6 +55,10 @@ ninfer_add_test(ninfer_effective_thinking_budget_test
   STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_effective_thinking_budget.cpp")
 
+ninfer_add_test(ninfer_script_suppression_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_script_suppression.cpp")
+
 ninfer_add_test(ninfer_engine_logprobs_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_engine_logprobs_real.cpp"
   LIBRARIES ninfer_engine)

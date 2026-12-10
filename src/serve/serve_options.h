@@ -257,6 +257,7 @@ struct ServeOptions {
     std::optional<SamplingOverrides> post_thinking_overrides;
     bool greedy                 = false; // --greedy: force temperature 0 (exact argmax)
     bool gumbel_sampling        = false; // --gumbel-sampling (EngineOptions::gumbel_sampling)
+    bool suppress_scripts       = false; // --suppress-scripts (EngineOptions::suppress_scripts)
     product::LogLevel log_level = product::LogLevel::Info;
 
     // Exact process argv for the server-start record. Secret-bearing option values are redacted

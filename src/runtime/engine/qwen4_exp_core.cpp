@@ -38,6 +38,7 @@
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/model_instance.h"
+#include "text/script_suppression.h"
 #include "text/structured_output.h"
 
 #include <cuda_bf16.h>
@@ -872,6 +873,8 @@ struct Qwen4ExpCore::Impl {
         const std::uint32_t* mask                = nullptr; // a grammar's next-token mask
         // The typed readout's token ids, on a request's first generated token only.
         const std::vector<TokenId>* readout = nullptr;
+        // Sampled under the script-suppression mask (--suppress-scripts).
+        bool suppress = false;
     };
 
     Qwen4ExpInstance& instance;
@@ -925,6 +928,8 @@ struct Qwen4ExpCore::Impl {
     // bitmasks too. The host side is staged in pinned memory: configs, positions, sampled tokens.
     DeviceBuffer sample_config, sample_position, sample_out, token_counts, score_targets, score_out;
     DeviceBuffer token_mask;
+    // --suppress-scripts: one bit per token, clear for the Han, kana and Cyrillic ones.
+    DeviceBuffer script_mask;
     // A row's logits kept while its grammar mask is late (one per sequence), and those of the rows
     // sampled together afterwards, side by side.
     DeviceBuffer saved_logits, deferred_logits;
@@ -1023,6 +1028,16 @@ struct Qwen4ExpCore::Impl {
         }
         i.holds.clear();
         RankBinding bind(device, i.executor->head_rank());
+        if (options.suppress_scripts) {
+            const text::ScriptMask mask = text::build_script_mask(
+                domain, [&](int token) { return i.frontend.token_bytes(token); });
+            script_mask = DeviceBuffer(mask.allowed.size() * sizeof(std::uint32_t));
+            CUDA_CHECK(cudaMemcpy(script_mask.p, mask.allowed.data(),
+                                  mask.allowed.size() * sizeof(std::uint32_t),
+                                  cudaMemcpyHostToDevice));
+            std::fprintf(stderr, "script suppression: %zu of %u tokens masked\n", mask.suppressed,
+                         static_cast<unsigned>(domain));
+        }
         const std::size_t rows = slots.size();
         // A sampling call's columns per row: one, or a verification's drafts and bonus.
         const std::size_t width = std::size_t(verify_drafts) + 1;
@@ -2076,6 +2091,10 @@ struct Qwen4ExpCore::Impl {
                     static_cast<const std::uint32_t*>(token_mask.p) + b * mask_words();
                 config.token_mask_stride = static_cast<std::int32_t>(mask_words());
                 masked                   = true;
+            } else if (row.suppress) {
+                // One row serves every column: the mask does not depend on the drafts before it.
+                config.token_mask        = static_cast<const std::uint32_t*>(script_mask.p);
+                config.token_mask_stride = 0;
             }
             configs[b]   = config;
             positions[b] = static_cast<std::int32_t>(row.position);
@@ -2199,7 +2218,10 @@ struct Qwen4ExpCore::Impl {
                          .readout  = exec.logprobs && !exec.readout_tokens.empty() &&
                                              r.first_token == Clock::time_point{}
                                          ? &exec.readout_tokens
-                                         : nullptr};
+                                         : nullptr,
+                         .suppress = script_mask.p != nullptr &&
+                                     r.options.output.suppress_scripts &&
+                                     !r.output.in_tool_call()};
     }
 
     // Frees the request's sequence (keeping its state for the context cache) and completes it.
@@ -3560,6 +3582,9 @@ struct Qwen4ExpCore::Impl {
                     config.token_mask_stride = static_cast<std::int32_t>(mask_words());
                     masked                   = true;
                 }
+            } else if (row.suppress) {
+                config.token_mask        = static_cast<const std::uint32_t*>(script_mask.p);
+                config.token_mask_stride = 0;
             }
             configs[j] = config;
         }

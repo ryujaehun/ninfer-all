@@ -637,6 +637,10 @@ struct EngineOptions {
     // token first. The draws differ from the default's for the same seed; greedy requests are
     // unaffected. DFlash2 drafts keep their rejection-sampled verification.
     bool gumbel_sampling = false;
+    // Requests that opt in (OutputOptions::suppress_scripts) sample under a vocabulary mask that
+    // clears every token spelling Han, kana or Cyrillic letters, so a Korean or English answer
+    // does not drift into them. Built once from the tokenizer at startup; Qwen4Exp only.
+    bool suppress_scripts = false;
     // Admit waiting requests to free lanes while other requests prefill, instead of holding
     // admission until the staged prefill finishes.
     bool concurrent_prefill = false;
