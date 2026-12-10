@@ -2,6 +2,7 @@
 #include "product/hybrid_expert_options.h"
 #include "product/kv_resident_options.h"
 #include "product/launch_config/launch_config.h"
+#include "product/ngram_table_options.h"
 #include "product/option_layers.h"
 #include "product/rope_yarn_options.h"
 #include "product/speculative_options.h"
@@ -451,6 +452,8 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
             }
         } else if (product::parse_kv_resident_option(
                        arg, options.kv_resident, [&] { return value("--kv-resident"); })) {
+        } else if (product::parse_ngram_table_option(arg, options.ngram_table,
+                                                     [&] { return value(std::string(arg).c_str()); })) {
         } else if (arg == "--expert-cache-mib") {
             const std::string mib = value("--expert-cache-mib");
             if (mib == "auto") {

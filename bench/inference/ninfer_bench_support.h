@@ -73,6 +73,7 @@ struct BenchOptions {
     bool kv_cache_explicit      = false; // --kv-dtype given (else Inkling 2 stores MXFP8)
     std::optional<std::uint32_t> kv_resident; // --kv-resident: unset auto, 0 every position
     SpeculativeOptions speculative;
+    NgramTableOptions ngram_table; // --ngram-table and the options that go with it
     ExpertResidency expert_residency = ExpertResidency::Device;
     EmbeddingResidency embedding_residency = EmbeddingResidency::Device;
     std::optional<std::uint64_t> expert_cache_bytes;

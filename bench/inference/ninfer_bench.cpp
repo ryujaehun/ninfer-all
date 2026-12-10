@@ -154,6 +154,7 @@ int main(int argc, char** argv) {
         engine_options.kv_resident_positions = options.kv_resident;
         engine_options.context_cache.enabled = false;
         engine_options.speculative           = options.speculative;
+        engine_options.ngram_table           = options.ngram_table;
         engine_options.cuda_graph_mode       = options.cuda_graph_mode;
         engine_options.prefill_a8            = options.prefill_a8;
         engine_options.hc_q8                 = options.hc_q8;
