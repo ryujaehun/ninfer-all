@@ -1,6 +1,7 @@
 #include "serve/translate.h"
 #include "serve/request_json.h"
 #include "product/prompt_input/prompt_input.h"
+#include "text/script_suppression.h"
 
 #include <nlohmann/json.hpp>
 
@@ -489,6 +490,22 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
         request.structured_output.kind == StructuredOutputKind::None &&
         (request.uses_tools() || request.has_tool_history());
     options.output.tool_name_max_length = static_cast<std::uint32_t>(request.tool_name_max_length);
+    // --suppress-scripts: a chat request is sampled without Han, kana and Cyrillic tokens unless
+    // its last user message writes or names those languages.
+    if (server.suppress_scripts && !request.raw_prompt) {
+        bool asks = false;
+        for (auto turn = request.messages.rbegin(); turn != request.messages.rend(); ++turn) {
+            if (turn->role != ChatRole::User) { continue; }
+            for (const ContentPart& part : turn->content) {
+                if (part.kind == ContentKind::Text &&
+                    ninfer::text::text_asks_for_suppressed_scripts(part.text)) {
+                    asks = true;
+                }
+            }
+            break;
+        }
+        options.output.suppress_scripts = !asks;
+    }
     options.stop.include_model_defaults = !request.ignore_eos;
     options.stop.strings.reserve(request.stop_strings.size() *
                                  (request.stop_strings_apply_to_reasoning ? 2U : 1U));
