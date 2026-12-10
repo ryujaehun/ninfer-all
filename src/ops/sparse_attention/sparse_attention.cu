@@ -238,6 +238,48 @@ __device__ __forceinline__ void decode_value(const KvPlanes& planes, const std::
     }
 }
 
+// K8V4's tile rows in two steps, so a tile's global loads can be issued while the tile before it is
+// scored: the codes and scales as stored (rk8v4_load), then the FP16 pairs the staged tile holds
+// (rk8v4_key_words, rk8v4_value_words). Together they are decode_key and decode_value of this
+// storage, operation for operation.
+struct Rk8v4Raw {
+    int4 key;
+    uint2 value;
+    float key_scale;
+    float value_scale;
+};
+
+template <int Shift>
+__device__ __forceinline__ Rk8v4Raw rk8v4_load(const KvPlanes& planes, const std::int32_t* table,
+                                               int head, int p, int c) {
+    const int d = c * kChunk;
+    Rk8v4Raw raw;
+    const auto* key_codes = static_cast<const std::int8_t*>(planes.k) +
+                            plane_offset<256, Shift>(table, planes.heads, head, p, d);
+    raw.key       = load_vec<int4>(key_codes);
+    raw.key_scale = scale_at(planes.k_scale, plane_offset<4, Shift>(table, planes.heads, head, p, d / 64));
+    const auto* value_bytes = static_cast<const std::uint8_t*>(planes.v) +
+                              plane_offset<128, Shift>(table, planes.heads, head, p, d / 2);
+    raw.value       = load_vec<uint2>(value_bytes);
+    raw.value_scale =
+        scale_at(planes.v_scale, plane_offset<8, Shift>(table, planes.heads, head, p, d / 32));
+    return raw;
+}
+
+template <bool PackedDecode>
+__device__ __forceinline__ void rk8v4_key_words(const Rk8v4Raw& raw,
+                                                unsigned (&out)[kWordsPerChunk]) {
+    if constexpr (PackedDecode)
+        codes_to_half_packed(raw.key, raw.key_scale, out);
+    else
+        codes_to_half(raw.key, raw.key_scale, out);
+}
+
+__device__ __forceinline__ void rk8v4_value_words(const Rk8v4Raw& raw,
+                                                  unsigned (&out)[kWordsPerChunk]) {
+    codes_to_half(kv_cache_int4_unpack_i8x16(raw.value), raw.value_scale, out);
+}
+
 // The staged tiles hold the cache's own BF16 rows, or a quantized cache's rows decoded to FP16.
 template <KvCacheStorage Storage>
 using TileElement = std::conditional_t<Storage == KvCacheStorage::BFloat16 ||
@@ -345,13 +387,56 @@ __global__ void __launch_bounds__(Group * 32)
             load_tile(begin + tile * kTile, kw[tile], vw[tile]);
         }
     }
+    // K8V4 tiles are read one tile ahead: the codes of tile t + 1 are loaded into registers once
+    // tile t is staged and arrive while it is scored, where the staging of a tile used to wait for
+    // its own loads.
+    constexpr bool kAhead8 = Storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64;
+    constexpr int kStageTasks = (kTile * kChunks + kThreads - 1) / kThreads;
+    Rk8v4Raw staged[kAhead8 ? kStageTasks : 1] = {};
+    const auto fetch_ahead = [&](int base) {
+        if constexpr (kAhead8) {
+#pragma unroll
+            for (int n = 0; n < kStageTasks; ++n) {
+                const int i = static_cast<int>(threadIdx.x) + n * kThreads;
+                const int row = i / kChunks, c = i % kChunks;
+                if (i < kTile * kChunks && base + row < end) {
+                    const int p = position_at(blocks, count, tail_begin, base + row);
+                    staged[n]   = rk8v4_load<Shift>(planes, block_table, kv_head, p, c);
+                }
+            }
+        }
+    };
+    if constexpr (kAhead8) { fetch_ahead(begin); }
     float running_max = -INFINITY, running_sum = 0.0f;
     float acc[8]      = {};
 #pragma unroll 1
     for (int base = begin; base < end; base += kTile) {
         __syncthreads();
         // Stage the tile: 32 rows of K and V, 4-byte words (the padded rows are not 16B aligned).
-        if constexpr (kQuantized) {
+        if constexpr (kAhead8) {
+#pragma unroll
+            for (int n = 0; n < kStageTasks; ++n) {
+                const int i = static_cast<int>(threadIdx.x) + n * kThreads;
+                if (i < kTile * kChunks) {
+                    const int row = i / kChunks, c = i % kChunks;
+                    unsigned kw[kWordsPerChunk] = {}, vw[kWordsPerChunk] = {};
+                    if (base + row < end) {
+                        rk8v4_key_words<PackedDecode>(staged[n], kw);
+                        rk8v4_value_words(staged[n], vw);
+                    }
+                    auto* key_words =
+                        reinterpret_cast<unsigned*>(&keys[row * kRowStride + c * kChunk]);
+                    auto* value_words =
+                        reinterpret_cast<unsigned*>(&values[row * kRowStride + c * kChunk]);
+#pragma unroll
+                    for (int w = 0; w < kWordsPerChunk; ++w) {
+                        key_words[w]   = kw[w];
+                        value_words[w] = vw[w];
+                    }
+                }
+            }
+            fetch_ahead(base + kTile);
+        } else if constexpr (kQuantized) {
             for (int i = threadIdx.x; i < kTile * kChunks; i += kThreads) {
                 const int row = i / kChunks, c = i % kChunks;
                 const int index             = base + row;
