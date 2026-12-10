@@ -651,6 +651,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                drafter's draws under the same noise: other\n"
            "                                tokens than the default draw for the same seed\n"
            "                                (default off)\n"
+           "  --suppress-scripts            sample under a vocabulary mask without Han, kana\n"
+           "                                and Cyrillic tokens, except for a request that\n"
+           "                                writes or names those languages (Qwen4Exp only;\n"
+           "                                default off)\n"
            "  --post-thinking               sample a thinking request's answer with the\n"
            "                                post-thinking preset (temperature 0.2) from the\n"
            "                                token after its reasoning closes (default off;\n"
@@ -1938,6 +1942,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "gumbel-sampling", [&](bool on) { options.gumbel_sampling = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "suppress-scripts", [&](bool on) { options.suppress_scripts = on; })) {
             continue;
         }
         if (product::switch_option(arg, "post-thinking", [&](bool on) {

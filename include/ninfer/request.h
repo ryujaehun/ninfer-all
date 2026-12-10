@@ -239,6 +239,10 @@ struct OutputOptions {
     // Presentation constraint supplied by the protocol adapter. It bounds only Qwen's emitted
     // function-name grammar; it does not require the name to match a currently declared tool.
     std::uint32_t tool_name_max_length = 128;
+    // Sample this request under the script-suppression mask (EngineOptions::suppress_scripts):
+    // no Han, kana or Cyrillic token, outside a tool call's arguments. Without the engine option
+    // it does nothing.
+    bool suppress_scripts = false;
 };
 
 struct NgramSessionHints {
