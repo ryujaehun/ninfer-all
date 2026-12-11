@@ -252,8 +252,17 @@ __device__ __forceinline__ float2 to_float2(const __half2& pair) { return __half
 
 // Split: this CTA takes positions [64 z, 64 z + 64) of the list and leaves its partial softmax in
 // `partial`; otherwise the whole list, normalised into `out`.
+// A quantized prompt call stages 16-key tiles so that the block's shared memory is 25 KB rather than
+// 41 KB and three blocks, not two, share an SM; a lane pair then scores a key, one half of its
+// dimensions each.
+template <bool Split, KvCacheStorage Storage>
+constexpr bool narrow_tile() {
+    return !Split && Storage != KvCacheStorage::BFloat16 && Storage != KvCacheStorage::Float16 &&
+           Storage != KvCacheStorage::Bf16Packed;
+}
+
 template <int Group, bool Split, KvCacheStorage Storage, int Shift, bool PackedDecode = false>
-__global__ void __launch_bounds__(Group * 32)
+__global__ void __launch_bounds__(Group * 32, narrow_tile<Split, Storage>() ? (Group <= 8 ? 3 : 2) : 1)
     sparse_attention_kernel(const __nv_bfloat16* q, const int* first, const int* selected,
                             const int* counts, KvPlanes planes,
                             const std::int32_t* __restrict__ block_table, float scale,
@@ -269,9 +278,11 @@ __global__ void __launch_bounds__(Group * 32)
     constexpr bool kRotatedValues =
         Storage == KvCacheStorage::Nvfp4Group16 || Storage == KvCacheStorage::Fp8KeyNvfp4Value;
     constexpr int kThreads = Group * 32;
+    constexpr bool kNarrow = narrow_tile<Split, Storage>();
+    constexpr int kT       = kNarrow ? kTile / 2 : kTile; // keys staged per tile
     __shared__ float query[Group][kHeadDim];
-    __shared__ Element keys[kTile * kRowStride];
-    __shared__ Element values[kTile * kRowStride];
+    __shared__ Element keys[kT * kRowStride];
+    __shared__ Element values[kT * kRowStride];
     if constexpr (Split) {
         // A call of a few queries follows its appends and its selection in the captured chain.
         pdl::arch_enter();
@@ -318,8 +329,8 @@ __global__ void __launch_bounds__(Group * 32)
     // tiles at once.
     constexpr bool kDirect   = !kQuantized && !kPacked;
     constexpr int kPieces    = kHeadDim / 8;
-    constexpr int kPerThread = kDirect ? (kTile * kPieces + kThreads - 1) / kThreads : 1;
-    constexpr int kAhead     = kDirect && Split ? kSplitPositions / kTile : 1;
+    constexpr int kPerThread = kDirect ? (kT * kPieces + kThreads - 1) / kThreads : 1;
+    constexpr int kAhead     = kDirect && Split ? kSplitPositions / kT : 1;
     uint4 kw[kAhead][kPerThread], vw[kAhead][kPerThread];
     const auto load_tile = [&](int base, uint4(&k_out)[kPerThread], uint4(&v_out)[kPerThread]) {
         const auto* k_pages = static_cast<const Element*>(planes.k);
@@ -330,7 +341,7 @@ __global__ void __launch_bounds__(Group * 32)
             const int row = i / kPieces, piece = i % kPieces;
             k_out[n] = make_uint4(0, 0, 0, 0);
             v_out[n] = make_uint4(0, 0, 0, 0);
-            if (i < kTile * kPieces && base + row < end) {
+            if (i < kT * kPieces && base + row < end) {
                 const int p = position_at(blocks, count, tail_begin, base + row);
                 const std::int64_t offset =
                     plane_offset<kHeadDim, Shift>(block_table, planes.heads, kv_head, p, 8 * piece);
@@ -342,17 +353,17 @@ __global__ void __launch_bounds__(Group * 32)
     if constexpr (kDirect && Split) {
 #pragma unroll
         for (int tile = 0; tile < kAhead; ++tile) {
-            load_tile(begin + tile * kTile, kw[tile], vw[tile]);
+            load_tile(begin + tile * kT, kw[tile], vw[tile]);
         }
     }
     float running_max = -INFINITY, running_sum = 0.0f;
     float acc[8]      = {};
 #pragma unroll 1
-    for (int base = begin; base < end; base += kTile) {
+    for (int base = begin; base < end; base += kT) {
         __syncthreads();
         // Stage the tile: 32 rows of K and V, 4-byte words (the padded rows are not 16B aligned).
         if constexpr (kQuantized) {
-            for (int i = threadIdx.x; i < kTile * kChunks; i += kThreads) {
+            for (int i = threadIdx.x; i < kT * kChunks; i += kThreads) {
                 const int row = i / kChunks, c = i % kChunks;
                 const int index             = base + row;
                 unsigned kw[kWordsPerChunk] = {}, vw[kWordsPerChunk] = {};
@@ -374,7 +385,7 @@ __global__ void __launch_bounds__(Group * 32)
             }
         } else if constexpr (kPacked) {
             constexpr int kChunksPerRow = kHeadDim / 8;
-            for (int i = threadIdx.x; i < kTile * kChunksPerRow; i += kThreads) {
+            for (int i = threadIdx.x; i < kT * kChunksPerRow; i += kThreads) {
                 const int row = i / kChunksPerRow, c = i % kChunksPerRow;
                 const int index = base + row;
                 uint4 kw = make_uint4(0, 0, 0, 0), vw = make_uint4(0, 0, 0, 0);
@@ -410,7 +421,7 @@ __global__ void __launch_bounds__(Group * 32)
 #pragma unroll
             for (int n = 0; n < kPerThread; ++n) {
                 const int i = static_cast<int>(threadIdx.x) + n * kThreads;
-                if (i < kTile * kPieces) {
+                if (i < kT * kPieces) {
                     const int row = i / kPieces, piece = i % kPieces;
                     auto* key_words =
                         reinterpret_cast<unsigned*>(&keys[row * kRowStride + 8 * piece]);
@@ -428,18 +439,25 @@ __global__ void __launch_bounds__(Group * 32)
             }
         }
         __syncthreads();
-        // Lane j scores key base + j for this warp's head.
-        float score = -INFINITY;
-        if (base + lane < end) {
-            float dot       = 0.0f;
-            const Pair* row = reinterpret_cast<const Pair*>(&keys[lane * kRowStride]);
+        // Lane j scores key base + j for this warp's head. A narrow tile has 16 keys: lanes j and
+        // j + 16 each sum half of the dimensions of key base + j.
+        constexpr int kHalf = kNarrow ? 2 : 1;
+        const int key_lane  = kNarrow ? (lane & (kT - 1)) : lane;
+        const int half      = kNarrow ? (lane / kT) : 0;
+        const bool key_valid = base + key_lane < end;
+        float dot            = 0.0f;
+        if (key_valid) {
+            constexpr int kPairs = kHeadDim / 2 / kHalf;
+            const Pair* row = reinterpret_cast<const Pair*>(&keys[key_lane * kRowStride]) + half * kPairs;
+            const float* q_row = &query[warp][0] + half * 2 * kPairs;
 #pragma unroll 8
-            for (int pair = 0; pair < kHeadDim / 2; ++pair) {
+            for (int pair = 0; pair < kPairs; ++pair) {
                 const float2 k = to_float2(row[pair]);
-                dot = fmaf(query[warp][2 * pair], k.x, fmaf(query[warp][2 * pair + 1], k.y, dot));
+                dot = fmaf(q_row[2 * pair], k.x, fmaf(q_row[2 * pair + 1], k.y, dot));
             }
-            score = dot * scale;
         }
+        if constexpr (kNarrow) { dot += __shfl_xor_sync(0xffffffffu, dot, kT); }
+        const float score = key_valid ? dot * scale : -INFINITY;
         float tile_max = score;
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
@@ -447,8 +465,9 @@ __global__ void __launch_bounds__(Group * 32)
         }
         const float new_max    = fmaxf(running_max, tile_max);
         const float correction = __expf(running_max - new_max);
-        const float weight     = base + lane < end ? __expf(score - new_max) : 0.0f;
-        float weight_sum       = weight;
+        const float weight     = key_valid ? __expf(score - new_max) : 0.0f;
+        // A narrow tile's two lane halves hold the same key: sum the first half only.
+        float weight_sum       = (!kNarrow || lane < kT) ? weight : 0.0f;
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
             weight_sum += __shfl_xor_sync(0xffffffffu, weight_sum, offset);
@@ -457,7 +476,7 @@ __global__ void __launch_bounds__(Group * 32)
         running_max = new_max;
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[i] *= correction;
-        const int keys_in_tile = min(kTile, end - base);
+        const int keys_in_tile = min(kT, end - base);
         for (int j = 0; j < keys_in_tile; ++j) {
             const float p   = __shfl_sync(0xffffffffu, weight, j);
             const Pair* row = reinterpret_cast<const Pair*>(&values[j * kRowStride + lane * 8]);
