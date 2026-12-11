@@ -256,7 +256,7 @@ __device__ __forceinline__ float2 to_float2(const __half2& pair) { return __half
 // 41 KB and three blocks, not two, share an SM; a lane pair then scores a key, one half of its
 // dimensions each.
 template <bool Split, KvCacheStorage Storage>
-constexpr bool narrow_tile() {
+__host__ __device__ constexpr bool narrow_tile() {
     return !Split && Storage != KvCacheStorage::BFloat16 && Storage != KvCacheStorage::Float16 &&
            Storage != KvCacheStorage::Bf16Packed;
 }
