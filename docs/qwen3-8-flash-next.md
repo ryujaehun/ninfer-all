@@ -302,7 +302,7 @@ the same options, and the Docker image's `serve` command takes them with the fil
 | `--ngram-ram-mib N` | `disk`: cached rows and their index (default `0`, off); `ram-hot`: resident profile rows and their index (default 4096 MiB) |
 | `--ngram-lock` | `ram`, `ram-hot`: lock the resident rows in physical memory (`mlock`, `VirtualLock`; needs the memlock limit or the privilege) |
 | `--no-ngram-table` | run without the n-gram table: see [below](#without-the-n-gram-table) |
-| `--kv-resident N\|all\|auto` | positions of each sparse-attention layer's KV a sequence keeps in device memory; a longer `--max-context` streams those layers ([streamed KV](#streamed-sparse-attention-kv)). `auto` (default): 32,768 with host or disk experts; with device experts all, or 32,768 on one GPU where every position's KV would take more than half the memory free after the weights, 16,384 where a drafter runs and the indexer would take more than half that memory |
+| `--kv-resident N\|all\|auto` | positions of each sparse-attention layer's KV a sequence keeps in device memory; a longer `--max-context` streams those layers ([streamed KV](#streamed-sparse-attention-kv)). `auto` (default): 32,768 with host or disk experts; with device experts all, or on one GPU, where every position's KV would leave less than 320 MiB beside the sequences' snapshots once the rest is allocated, as many as leave that room beside a layer's staging copy and the prompt span, at least 32,768 (16,384 where a drafter runs and the indexer would take more than half the memory free after the weights) |
 | `--embedding-residency device\|host` | the input token embedding in the GPU's weight arena (default) or in pinned host memory mapped into the GPU, which each step's gather reads over the bus; one device or pipeline stages, not `--tensor-parallel`. On an RTX 3090 Qwen4-35B-A3B UD-IQ4_XS kept 19.0 GiB of weights on the GPU instead of 19.3 and wrote the same tokens at 166.3-166.5 tok/s without drafts against 166.2-166.6, and 248.3-249.0 and 206.6-207.0 with automatic drafting on code and prose against 248.5-248.7 and 206.9-207.1; startup took 8.5 s instead of 7.2 |
 | `--rope-yarn`, `--rope-yarn-factor F` | YaRN past the native 262,144 positions, as for the Qwen3.5 family: at `--max-context` / 262,144 once the window passes it, or at a fixed factor `F` (`1..4`) for every position. It reaches every rotation the model makes, the sparse-attention layers', their indexer's and the MTP block's, and changes every answer, short ones too. Without it positions past 262,144 rotate unscaled. `--rope-scaling-factor` is not available for this model. The startup log names the factor, and the request log's `server_start` record reports the resolved rotation (`engine.rope`) |
 | `--devices A,B,...` | one pipeline stage per GPU; layers are split so that every stage holds about the same stored bytes (`--stage-layers` overrides); with host or disk experts each GPU copies and caches the experts of its own stage's layers ([measured](#host-and-disk-experts-over-two-rtx-4090s)) |
@@ -722,10 +722,11 @@ length, so BF16 stays the default.
 
 Each query of a sparse-attention layer reads 512 blocks of four positions that the indexer selects
 and its own incomplete block, so most of a long context's KV sits unread at each step. With
-`--kv-resident N` below `--max-context` (by default 32,768 positions with host or disk experts, and
-with device experts on one GPU where every position's KV would take more than half the memory free
-after the weights, 16,384 where the indexer would take more than half that memory beside a drafter,
-below) a sequence keeps each of the 12 layers' whole KV in pinned host memory, addressed by the
+`--kv-resident N` below `--max-context` (by default 32,768 positions with host or disk experts;
+with device experts on one GPU, where every position's KV would leave less than 320 MiB beside the
+sequences' snapshots once the rest is allocated, as many as leave that room beside a layer's staging
+copy and the prompt span, at least 32,768, or 16,384 where the indexer would take more than half the
+memory free after the weights beside a drafter, below) a sequence keeps each of the 12 layers' whole KV in pinned host memory, addressed by the
 GPU, and the device holds a pool of N / 4 blocks per layer (at least 513 for each token of a
 verification window). Before each decode or verification call's attention, a kernel looks up every
 block the queries read, claims the missing ones, gives each a pool slot by a CLOCK sweep (a slot the
@@ -738,9 +739,14 @@ or disk experts, and lets a longer context fit beside device experts. The reside
 Strata's `kv_stream` (MIT).
 
 The indexer scores every block of a query's history before it selects 512, four bytes a block and
-query in the workspace, beside each attention layer's pooled keys (512 bytes a block). Where a
+query in the workspace, beside each attention layer's pooled keys (512 bytes a block). A block of 256
+threads scores up to eight queries over up to eight passes of 64 blocks: the most of both that still
+leaves every SM a block of threads, chosen on the device from the blocks the call sees, so a graph
+replayed at any position keeps the SMs busy. The keys are those of one query a block of threads, bit
+for bit; on an RTX 3090 the scoring took 0.19-0.98 of that form's time at 11 points between 1 and 32
+queries and 2,048 and 262,144 blocks, and a 190,322-token summary decoded 6.1% faster. Where a
 drafter runs with device experts on one GPU and the pooled keys and a prompt chunk's scores would
-take more than half the memory free after the weights, the pool keeps 16,384 positions, and a call
+take more than half the memory free after the weights, the pool keeps at least 16,384 positions, and a call
 whose scores would take more than those of a 1,024-token prompt chunk at 262,144 positions
 (256 MiB) scores its queries in spans of a multiple of 256 within that amount: at 1,048,576
 positions, four spans of 256 instead of 1 GiB at once. On an RTX 3090 that lets Qwen4-35B-A3B's MTP
@@ -844,8 +850,9 @@ Once the Engine has had nothing to run for 50 ms, it pins more pages in 64 MiB c
 whole budget is pinned (on Windows and WSL2, while shared GPU memory keeps 1 GiB for later pins;
 the budget shrinks to the pages that pinned, [Windows](build-windows.md#build)); a request that
 arrives meanwhile waits for the chunk in progress (about 32 ms,
-[measured](#media-conversations-on-one-rtx-4090)), and the store pins pages itself only when the
-free ones fall short. Pinning while a request waits is slow where the
+[measured](#media-conversations-on-one-rtx-4090)). As images take pages from the startup reserve, a
+thread of the store pins pages back to it, 8 MiB at a time, while requests run; the store pins pages
+itself only when the free ones fall short. Pinning while a request waits is slow where the
 experts and the page cache fill the host's memory: on an RTX 4090 host with IQ3_S host experts,
 pinning the two images of a 32K-token prompt held a short prompt after it for 2.3 s, and faulting
 in pageable memory for them 1.8 s; into the pages pinned at startup they copy in 15 ms, and the
@@ -946,7 +953,9 @@ The first draft at or below the floor participates in verification. Eager chains
 the confidence on the host between steps. Verification widths up to 8 have their own CUDA Graphs. A round of several requests runs without
 graphs; the graphs of a single request's passes are captured at startup and shared by the
 sequences. The floor is part of the disk context-cache profile. `--spec mtp` keeps the full window
-unless `--draft-min-p` is set; the automatic drafting uses 0.5 unless `--draft-min-p` sets another
+unless `--draft-min-p` is set; the automatic drafting uses 0.5 (0.8 for Qwen4-35B-A3B's two
+drafts with device experts, [MTP with a confidence
+floor](qwen4-35b-a3b.md#mtp-with-a-confidence-floor-on-one-gpu)) unless `--draft-min-p` sets another
 floor (0 keeps the full window). On an RTX 4090 with the IQ3_S release's
 host experts (EPYC 7V13, 32-CPU quota, 64K context; 256 greedy tokens after a code prompt, a prose
 prompt and a 31,865-token document, once per `--kv-dtype` format) three drafts with the floor 0.5
@@ -981,8 +990,10 @@ the published Flash-Next and Edge0 artifacts store none.
 
 With `--lookup-ngram N`, a request whose last `N` tokens (the token it feeds next last) appeared
 earlier in its sequence proposes what followed them then, up to its own width
-(`--lookup-draft-tokens`, 7 by default and at most 15; a verification wider than eight tokens runs
-other kernels, so its greedy text can differ, see [Context lookup](qwen4-35b-a3b.md#context-lookup))
+(`--lookup-draft-tokens`: by default 31 at `--max-concurrency 1` on one device with
+device-resident GGUF experts, where a verification of any width keeps the text of decoding without
+drafts, and 7 elsewhere; at most 31 there and 15 elsewhere, see
+[Context lookup](qwen4-35b-a3b.md#context-lookup))
 whatever the MTP round drafts (`--draft-tokens`, or with
 `--adaptive-mtp` the width the controller chose), in place of the MTP block's drafts; the MTP block drafts the other requests of the round, and none when every
 request has such a proposal. The proposal is verified like any draft, so a wrong one costs speed,

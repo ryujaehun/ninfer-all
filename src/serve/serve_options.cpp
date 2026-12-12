@@ -11,6 +11,7 @@
 #include "product/rope_yarn_options.h"
 #include "product/tensor_split_options.h"
 #include "product/speculative_options.h"
+#include "text/banned_scripts.h"
 
 #include <nlohmann/json.hpp>
 
@@ -607,9 +608,11 @@ std::string serve_usage_text(const char* argv0) {
            "                                proposal would be (default 0: off; without\n"
            "                                --spec 8 on Flint and beside Qwen4-35B-A3B's MTP)\n"
            "  --lookup-draft-tokens N       drafts a context lookup proposes a round, apart\n"
-           "                                from --draft-tokens: 1..15, 1..7 where a family\n"
-           "                                verifies at most 7 (default 7; 3 on Inkling 2,\n"
-           "                                DeepSeek-V4.1 and Hy4-Flash)\n"
+           "                                from --draft-tokens: 1..31 on Flash-Next's family\n"
+           "                                (past 15 one request of device experts on one\n"
+           "                                device), 1..7 where a family verifies at most 7\n"
+           "                                (default 7; 3 on Inkling 2, DeepSeek-V4.1 and\n"
+           "                                Hy4-Flash)\n"
            "\n"
            "VISION (off by default)\n"
            "  --vision                      accept images and video and load the Vision GPU\n"
@@ -692,6 +695,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                regex, choice, GBNF) and strict tool arguments;\n"
            "                                reserves the grammar masks and adds a grammar\n"
            "                                stage to every DFlash round\n"
+           "  --banned-script NAME          a Unicode script (Han, Hiragana, Katakana,\n"
+           "                                Hangul, CJK, ...) whose letters the reply to a\n"
+           "                                request without banned_scripts never contains;\n"
+           "                                repeatable; needs --structured-output\n"
            "  --unconstrained-response-format\n"
            "                                without --structured-output, generate such a\n"
            "                                request unconstrained instead of refusing it\n"
@@ -1863,6 +1870,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "webui-mcp-proxy", [&](bool on) { options.webui_mcp_proxy = on; })) {
             continue;
         }
+        if (arg == "--banned-script") {
+            options.banned_scripts.push_back(require_value("--banned-script"));
+            continue;
+        }
         if (arg == "--ui-config-file") {
             options.ui_settings = read_ui_settings(require_value("--ui-config-file"));
             continue;
@@ -2199,6 +2210,16 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     }
     if (options.prefill_chunk % 128 != 0) {
         throw std::invalid_argument("--prefill-chunk must be a multiple of 128");
+    }
+    if (!options.banned_scripts.empty()) {
+        try {
+            options.banned_scripts = text::normalize_banned_scripts(options.banned_scripts);
+        } catch (const std::invalid_argument& e) {
+            throw std::invalid_argument(std::string("--banned-script: ") + e.what());
+        }
+        if (!options.structured_output) {
+            throw std::invalid_argument("--banned-script requires --structured-output");
+        }
     }
     if (options.unconstrained_response_format && options.structured_output) {
         throw product::OptionConflict(
